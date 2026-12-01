@@ -671,7 +671,7 @@ impl GitHub for Fake {
         let mut s = self.state.lock().unwrap();
         assert!(s.branches.contains_key(branch), "{branch} is missing");
         s.branches.insert(branch.into(), sha.into());
-        if let Some(i) = s.draft_heads.iter().position(|h| h == branch) {
+        if let Some(i) = s.draft_heads.iter().rposition(|h| h == branch) {
             let labels = s.draft_labels.get(&(1001 + i as PrNumber)).cloned();
             s.draft_runs.push((sha.into(), labels.unwrap_or_default()));
         }
@@ -4413,6 +4413,41 @@ async fn the_trunk_moving_while_a_batch_is_tested_builds_it_again() {
     assert_eq!(run.lane().len(), 2);
     run.tick().await;
     assert_eq!(run.merged(), [1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_leaving_a_pr_while_its_batch_is_tested_builds_it_again() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+    }));
+    // The checks of both PRs are read, then the batch's.
+    const BATCH: &str = "mergeloop/batch-1-2@t-1-2";
+    run.gh.then(|_| {});
+    run.gh.then(|_| {});
+    run.gh.then(|s| {
+        s.checks_on
+            .insert(BATCH.into(), [("ci".into(), CheckState::Pending)].into());
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .retain(|l| l != "breaking-api");
+    });
+    run.gh.then(|s| {
+        s.checks_on.remove(BATCH);
+    });
+    run.tick().await;
+    assert!(run.merged().is_empty());
+    assert_eq!(run.kinds(1), ["enqueued", "batch", "batch-stopped"]);
+    run.tick().await;
+    assert_eq!(run.merged(), [1, 2]);
+    let runs = run.gh.with(|s| s.draft_runs.clone());
+    assert_eq!(runs.last(), Some(&(BATCH.to_string(), Vec::new())));
 }
 
 #[tokio::test(start_paused = true)]

@@ -268,6 +268,9 @@ pub struct PendingMerge {
 pub struct BuiltBatch {
     pub trunk_sha: String,
     pub steps: Vec<BatchStep>,
+    /// The labels its draft PR carries from its PRs, sorted.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// One PR or stack of a batch: the head it merged (a stack's top), and the merge commit it made
