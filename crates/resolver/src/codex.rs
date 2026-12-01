@@ -173,6 +173,7 @@ impl Run {
     fn outcome(&self, ended: Ended) -> Outcome {
         let (status, stderr) = match ended {
             Ended::Stopped(why) => return Outcome::Failed(why),
+            Ended::TimedOut(why) => return Outcome::TimedOut(why),
             Ended::Exited(status, stderr) => (status, stderr),
         };
         if let Some(why) = &self.failed {

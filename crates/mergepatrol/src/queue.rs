@@ -23,7 +23,7 @@ use mergepatrol_executor::protocol::{
     Update,
 };
 use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_PER_JOB};
-use mergepatrol_executor::{Executor, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
     App, AppCredentials, BranchMerge, BranchMove, CheckState, Installation, MergeOutcome,
@@ -3724,8 +3724,10 @@ impl JobSandbox<'_> {
         for e in &result.events {
             record(ctx, key, number, &e.kind, &e.message).await?;
         }
-        if let JobOutcome::Failed { reason } = result.outcome {
-            bail!("{reason}");
+        match result.outcome {
+            JobOutcome::Done => {}
+            JobOutcome::Failed { reason } => bail!("{reason}"),
+            JobOutcome::TimedOut { reason } => return Err(AgentTimedOut(reason).into()),
         }
         Ok(result.events)
     }
@@ -3828,6 +3830,8 @@ impl JobSandbox<'_> {
             Ok(Ok(sha)) => Event::Fixed { head: sha },
             Ok(Err(event)) => event,
             Err(e) if Outdated::caused(&e) => Event::HeadMoved,
+            // Not the PR's failure: the caller runs it again.
+            Err(e) if AgentTimedOut::caused(&e) => return Err(e),
             Err(e) => {
                 let reason = format!("{e:#}");
                 match proposed_title(&reason, may_retitle) {
@@ -3975,7 +3979,7 @@ impl JobSandbox<'_> {
         }
         if let Err(e) = result {
             // Not the PR's failure: the caller runs it again, as for any error outside the PR.
-            if TimedOut::caused(&e) {
+            if TimedOut::caused(&e) || AgentTimedOut::caused(&e) {
                 return Err(e);
             }
             if Outdated::caused(&e) {
