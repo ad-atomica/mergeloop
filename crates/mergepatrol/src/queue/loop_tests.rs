@@ -44,6 +44,8 @@ type Action = Box<dyn FnOnce(&mut State) + Send>;
 
 #[derive(Default)]
 struct State {
+    /// Runs once, as the next merge lands.
+    on_merge: Option<Action>,
     /// `.mergepatrol/mergepatrol.yml` on the trunk.
     config: Option<String>,
     private: bool,
@@ -397,6 +399,9 @@ impl Fake {
             }
         }
         s.merges += 1;
+        if let Some(action) = s.on_merge.take() {
+            action(&mut s);
+        }
         let base = s.prs[&layers[0]].merges_into().to_owned();
         let mut tree = s.tree(&s.trunk_of(&base));
         for n in &layers {
@@ -4448,6 +4453,28 @@ async fn a_label_leaving_a_pr_while_its_batch_is_tested_builds_it_again() {
     assert_eq!(run.merged(), [1, 2]);
     let runs = run.gh.with(|s| s.draft_runs.clone());
     assert_eq!(runs.last(), Some(&(BATCH.to_string(), Vec::new())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_leaving_a_pr_while_its_batch_merges_stops_the_rest() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&2)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+        s.on_merge = Some(Box::new(|s| {
+            s.prs
+                .get_mut(&2)
+                .unwrap()
+                .labels
+                .retain(|l| l != "breaking-api");
+        }));
+    }));
+    run.tick().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.kinds(2).last().unwrap(), "batch-stopped");
 }
 
 #[tokio::test(start_paused = true)]

@@ -2740,11 +2740,26 @@ async fn merge_batch(
     batch: &Batch,
 ) -> Result<()> {
     let repo = &key.repo;
-    for (tested, step) in &batch.steps {
+    let queue = settings.labels();
+    // Each unit as it was read just before its merge: with the rest, the labels the batch's
+    // checks must still have run with.
+    let mut merged: Vec<Unit> = Vec::new();
+    for (i, (tested, step)) in batch.steps.iter().enumerate() {
         let now = tested.refreshed(gh, repo).await?;
         if !now.has_label(&settings.label) || now.branch_heads(gh, repo).await? != head_shas(tested)
         {
             let why = "the PR changed before its merge";
+            record_all(ctx, key, &tested.prs(), "batch-stopped", why).await?;
+            return Ok(());
+        }
+        let rest = try_join_all(
+            batch.steps[i + 1..]
+                .iter()
+                .map(|(u, _)| u.refreshed(gh, repo)),
+        )
+        .await?;
+        if carried_labels(merged.iter().chain([&now]).chain(&rest), &queue) != batch.labels {
+            let why = "the labels of its PRs changed before its merge";
             record_all(ctx, key, &tested.prs(), "batch-stopped", why).await?;
             return Ok(());
         }
@@ -2762,8 +2777,8 @@ async fn merge_batch(
         match merge_allowed(gh, settings, key, snap, number, head, MERGE_RETRIES).await? {
             MergeOutcome::Merged { sha } => {
                 let tree = gh.commit_tree(repo, &sha).await?;
-                let merged = Outcome::Merged(sha.clone());
-                finish(ctx, settings, gh, key, lane, tested, merged).await?;
+                let outcome = Outcome::Merged(sha.clone());
+                finish(ctx, settings, gh, key, lane, tested, outcome).await?;
                 if tree != step.tree {
                     let why = format!(
                         "the trunk came out as tree {tree}, not the batch's {}",
@@ -2772,6 +2787,7 @@ async fn merge_batch(
                     record_all(ctx, key, &tested.prs(), "diverged", &why).await?;
                     return Ok(());
                 }
+                merged.push(now);
             }
             MergeOutcome::Rejected(r) => {
                 let reason = Outcome::Ejected(EjectReason::MergeRejected(r));
