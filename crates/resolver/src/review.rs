@@ -89,7 +89,7 @@ pub fn review_build_findings(outcome: &Outcome, text: &str) -> Result<Vec<BuildF
 /// The review JSON an agent replied with, alone or in a code block, once it ran to the end.
 pub fn reply_json<T: DeserializeOwned>(outcome: &Outcome, text: &str) -> Result<T> {
     match outcome {
-        Outcome::Failed(why) => bail!("the agent failed: {why}"),
+        Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
         Outcome::GaveUp(why) => bail!("the agent gave up: {why}"),
         Outcome::Resolved => {}
     }

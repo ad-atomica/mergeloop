@@ -15,6 +15,7 @@ use mergepatrol_core::{
     Panel, RESOLVED_BY, SentBack, Spend, SpendTask, UPDATED_BY, Verdict, Vote, merge_reviews,
     most_first,
 };
+use mergepatrol_executor::AgentTimedOut;
 use mergepatrol_executor::protocol::{
     ANSWER_FILE, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, RESULT_FILE, REVIEW_FILE,
     ResolverSpec, ReviewOutput, Task, Update,
@@ -94,6 +95,9 @@ async fn run_to(spec: &JobSpec, out: &Path) -> Result<()> {
     let mut events = Vec::new();
     let outcome = match run(spec, &repo_dir, &out, &mut events).await {
         Ok(()) => JobOutcome::Done,
+        Err(e) if AgentTimedOut::caused(&e) => JobOutcome::TimedOut {
+            reason: format!("{e:#}"),
+        },
         Err(e) => JobOutcome::Failed {
             reason: format!("{e:#}"),
         },
@@ -465,6 +469,7 @@ impl Job<'_> {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("the resolver gave up: {reason}"),
             Outcome::Failed(why) => bail!("the resolver failed: {why}"),
+            Outcome::TimedOut(why) => return Err(AgentTimedOut(why).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != stopped_at {
             bail!("the agent moved HEAD");
@@ -569,7 +574,7 @@ impl Job<'_> {
         match outcome {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
-            Outcome::Failed(why) => bail!("the agent failed: {why}"),
+            Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
         }
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
@@ -875,7 +880,7 @@ impl Job<'_> {
             &run,
         );
         match &run.outcome {
-            Outcome::Failed(why) => bail!("the agent failed: {why}"),
+            Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
             Outcome::GaveUp(why) => bail!("the agent gave up: {why}"),
             Outcome::Resolved if !done => bail!("the agent answered nothing"),
             Outcome::Resolved => {}
@@ -1223,7 +1228,9 @@ impl Job<'_> {
 fn cast(run: &Resolution) -> Vote {
     match &run.outcome {
         Outcome::Resolved => vote(&run.text),
-        Outcome::GaveUp(why) | Outcome::Failed(why) => abstain(why.clone()),
+        Outcome::GaveUp(why) | Outcome::Failed(why) | Outcome::TimedOut(why) => {
+            abstain(why.clone())
+        }
     }
 }
 

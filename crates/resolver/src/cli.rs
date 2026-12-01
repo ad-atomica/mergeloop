@@ -29,8 +29,10 @@ pub(crate) fn bypass_proxy(cmd: &mut Command, url: &str) {
 pub(crate) enum Ended {
     /// The CLI exited by itself, with its stderr.
     Exited(ExitStatus, String),
-    /// It was killed: `on_event` stopped it, or it ran out of time. Why.
+    /// It was killed because `on_event` stopped it. Why.
     Stopped(String),
+    /// It was killed for running out of time. Says so.
+    TimedOut(String),
 }
 
 /// How long the output of a CLI that exited is still read: what it left running may hold it
@@ -82,7 +84,7 @@ pub(crate) async fn stream(
         Ok(Ok(Err(e))) => return Ok(Ended::Stopped(format!("{e:#}"))),
         Ok(Err(e)) => return Err(e),
         Err(_) => {
-            return Ok(Ended::Stopped(format!(
+            return Ok(Ended::TimedOut(format!(
                 "{name} did not finish in {timeout:?}"
             )));
         }

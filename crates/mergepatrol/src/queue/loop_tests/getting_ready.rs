@@ -10,8 +10,8 @@ use std::process::{Command, Stdio};
 
 use base64::Engine;
 use mergepatrol_core::{FIXED_BY, Outcome, Settled, UPDATED_BY};
-use mergepatrol_executor::TimedOut;
 use mergepatrol_executor::protocol::{JobResult, Update};
+use mergepatrol_executor::{AgentTimedOut, TimedOut};
 use mergepatrol_git::cache_path;
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
@@ -79,6 +79,8 @@ struct Agent {
     fails: Mutex<Option<String>>,
     /// How many of the next jobs run out of time.
     times_out: Mutex<u32>,
+    /// How many of the next jobs end with their agent out of time.
+    agent_times_out: Mutex<u32>,
     tasks: Mutex<Vec<Task>>,
     /// How each rebase job was asked to update its branch.
     updates: Mutex<Vec<Update>>,
@@ -183,6 +185,20 @@ impl Executor for Agent {
             outcome: JobOutcome::Failed { reason },
             events,
         };
+        let agent_timed_out = {
+            let mut left = self.agent_times_out.lock().unwrap();
+            let timed_out = *left > 0;
+            *left = left.saturating_sub(1);
+            timed_out
+        };
+        if agent_timed_out {
+            return Ok(JobResult {
+                outcome: JobOutcome::TimedOut {
+                    reason: "claude did not finish in 900s".into(),
+                },
+                events: Vec::new(),
+            });
+        }
         if let Some(reason) = self.fails.lock().unwrap().clone() {
             return Ok(failed(reason, Vec::new()));
         }
@@ -582,6 +598,7 @@ impl World {
             during: Default::default(),
             fails: Default::default(),
             times_out: Default::default(),
+            agent_times_out: Default::default(),
             tasks: Default::default(),
             updates: Default::default(),
         });
@@ -1006,6 +1023,37 @@ async fn a_rebase_that_runs_out_of_time_where_it_cannot_merge_runs_again_not_eje
         );
         if let Err(e) = world.try_tick().await {
             assert!(TimedOut::caused(&e), "{e:#}");
+            failed_ticks += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        failed_ticks, 1,
+        "the lane's job ran out of time, and ran again"
+    );
+    assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
+    assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
+}
+
+#[tokio::test]
+async fn a_rebase_whose_agent_runs_out_of_time_runs_again_not_ejected() {
+    let world = World::one_pr("feature.txt", "other.txt").await;
+    world.gh.with_mut(|s| {
+        s.prs.get_mut(&1).unwrap().conflicting = true;
+        s.repo_merge_methods = Some(vec!["rebase".into()]);
+    });
+    *world.agent.agent_times_out.lock().unwrap() = 2;
+    let _drain = world.drain().await;
+    let mut failed_ticks = 0;
+    let since = Instant::now();
+    while world.merged().is_empty() {
+        assert!(
+            since.elapsed() < SETTLES_WITHIN,
+            "stuck: {:?}",
+            world.kinds(1)
+        );
+        if let Err(e) = world.try_tick().await {
+            assert!(AgentTimedOut::caused(&e), "{e:#}");
             failed_ticks += 1;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
