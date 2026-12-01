@@ -407,6 +407,12 @@ impl GitHub for Cached<'_> {
         self.marking(repo, vec![key(format!("ref:{branch}"))], deleted)
             .await
     }
+    async fn fast_forward_branch(&self, repo: &RepoName, branch: &str, sha: &str) -> Result<()> {
+        let moved = GitHub::fast_forward_branch(self.gh, repo, branch, sha).await;
+        // The push runs `sha`'s workflows again, with the labels its PR has now.
+        let changes = vec![key(format!("ref:{branch}")), key(format!("checks:{sha}"))];
+        self.marking(repo, changes, moved).await
+    }
     async fn merge_into_branch(
         &self,
         repo: &RepoName,

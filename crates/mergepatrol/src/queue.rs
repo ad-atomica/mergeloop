@@ -14,8 +14,8 @@ use mergepatrol_analytics::{Analytics, Exit, QueuedPr};
 use mergepatrol_billing::Billing;
 use mergepatrol_core::{
     BatchStep, BuiltBatch, CHECKS_MISSING_FOR, CHECKS_TIMEOUT, Candidate, CheckFailure, ConfigPath,
-    EjectReason, EntryState, Event, Hold, Job, Lane, LaneChange, LayerHead, PendingMerge, Person,
-    Phase, PrNumber, PrSummary, RECHECK_MESSAGE, RepoName, RepoSettings, ReviewSettings,
+    EjectReason, EntryState, Event, Hold, Job, Labels, Lane, LaneChange, LayerHead, PendingMerge,
+    Person, Phase, PrNumber, PrSummary, RECHECK_MESSAGE, RepoName, RepoSettings, ReviewSettings,
     ReviewStatus, SpendTask, Transition, body_closing_commit_issues,
 };
 use mergepatrol_executor::protocol::{
@@ -1216,7 +1216,7 @@ async fn tick_lane(
     // PR runs again. A batch picks up where it was, unless what it tests changed: then it is
     // built again.
     if let Some(branch) = lane.batch_branch.clone() {
-        if let Some(batch) = built_batch(&lane, &snap, &units, branch.clone()) {
+        if let Some(batch) = built_batch(&lane, &snap, &units, branch.clone(), &settings.labels()) {
             run_batch(ctx, &settings, gh, &key, &snap, &mut lane, batch).await?;
             return Ok(Ran::Job);
         }
@@ -1245,7 +1245,9 @@ async fn tick_lane(
     // GitHub merges a PR behind the trunk, which a batch's PRs are, unless the trunk is strict.
     if next.len() > 1 && !rules.strict {
         let ready = batchable(gh, repo, &units, &rules.checks, &next).await?;
-        if let Some(batch) = build_batch(ctx, gh, &key, &snap, &mut lane, &ready).await? {
+        if let Some(batch) =
+            build_batch(ctx, gh, &key, &snap, &mut lane, &ready, &settings.labels()).await?
+        {
             run_batch(ctx, &settings, gh, &key, &snap, &mut lane, batch).await?;
             return Ok(Ran::Job);
         }
@@ -2352,12 +2354,15 @@ struct Batch {
     trunk_sha: String,
     /// Each unit, as tested, with the merge commit its top head made on the branch.
     steps: Vec<(Unit, BranchMerge)>,
+    /// The labels its draft PR carries from its units, as `carried_labels` reads them.
+    labels: Vec<String>,
 }
 
 impl Batch {
     fn built(&self) -> BuiltBatch {
         BuiltBatch {
             trunk_sha: self.trunk_sha.clone(),
+            labels: self.labels.clone(),
             steps: self
                 .steps
                 .iter()
@@ -2399,7 +2404,13 @@ impl Batch {
 }
 
 /// The lane's batch, as it was built on `branch`, while it still tests what is queued now.
-fn built_batch(lane: &Lane, snap: &RepoSnapshot, units: &[Unit], branch: String) -> Option<Batch> {
+fn built_batch(
+    lane: &Lane,
+    snap: &RepoSnapshot,
+    units: &[Unit],
+    branch: String,
+    queue: &Labels,
+) -> Option<Batch> {
     let built = lane.batch_built.as_ref()?;
     let steps = built
         .steps
@@ -2429,8 +2440,9 @@ fn built_batch(lane: &Lane, snap: &RepoSnapshot, units: &[Unit], branch: String)
         branch,
         trunk_sha: built.trunk_sha.clone(),
         steps,
+        labels: built.labels.clone(),
     };
-    stale(&snap.trunk_sha, units, &batch)
+    stale(&snap.trunk_sha, units, &batch, queue)
         .is_none()
         .then_some(batch)
 }
@@ -2444,6 +2456,7 @@ async fn build_batch(
     snap: &RepoSnapshot,
     lane: &mut Lane,
     units: &[Unit],
+    queue: &Labels,
 ) -> Result<Option<Batch>> {
     if units.len() < 2 {
         return Ok(None);
@@ -2474,14 +2487,47 @@ async fn build_batch(
         ctx.store.save_lane(key, lane).await?;
         return Ok(None);
     }
+    let labels = carried_labels(steps.iter().map(|(u, _)| u), queue);
     let batch = Batch {
         branch,
         trunk_sha: snap.trunk_sha.clone(),
         steps,
+        labels,
     };
     lane.batch_built = Some(batch.built());
     ctx.store.save_lane(key, lane).await?;
     Ok(Some(batch))
+}
+
+/// Opens the batch's draft PR with the labels it carries from its PRs, since a repo's CI can read
+/// them, as one that skips a check for a PR labeled to allow what it checks. A workflow reads the
+/// labels its event had, and the PR's first run starts as it opens, so with labels to carry the PR
+/// opens on the batch's first merge and moves to its head once labeled.
+async fn open_batch_pr(
+    gh: &dyn GitHub,
+    repo: &RepoName,
+    key: &LaneKey,
+    batch: &Batch,
+    title: &str,
+    body: &str,
+) -> Result<PrNumber> {
+    if batch.labels.is_empty() {
+        return gh
+            .open_draft_pr(repo, &batch.branch, &key.trunk, title, body)
+            .await;
+    }
+    let head = &batch.steps.last().expect("a batch has PRs").1.sha;
+    gh.delete_branch(repo, &batch.branch).await?;
+    gh.create_branch(repo, &batch.branch, &batch.steps[0].1.sha)
+        .await?;
+    let draft = gh
+        .open_draft_pr(repo, &batch.branch, &key.trunk, title, body)
+        .await?;
+    for label in &batch.labels {
+        gh.add_label(repo, draft, label).await?;
+    }
+    gh.fast_forward_branch(repo, &batch.branch, head).await?;
+    Ok(draft)
 }
 
 /// How a batch's checks ended.
@@ -2559,9 +2605,7 @@ async fn test_and_merge(
                 "MergeLoop tests these PRs together, then merges them one by one. It closes this PR when it is done: do not merge it.\n\n{}",
                 list.join("\n")
             );
-            let draft = gh
-                .open_draft_pr(repo, &batch.branch, &key.trunk, &title, &body)
-                .await?;
+            let draft = open_batch_pr(gh, repo, key, batch, &title, &body).await?;
             lane.batch_pr = Some(draft);
             ctx.store.save_lane(key, lane).await?;
             try_join_all(batch.steps.iter().map(|(unit, _)| async move {
@@ -2586,7 +2630,7 @@ async fn test_and_merge(
             true => now.trunk_sha,
             false => gh.branch_sha(repo, &key.trunk).await?,
         };
-        if let Some(why) = stale(&trunk_sha, &now_units, batch) {
+        if let Some(why) = stale(&trunk_sha, &now_units, batch, &settings.labels()) {
             break Tested::Stale(why);
         }
         let checks = checks_verdict(gh, key, head, opened, &[]).await?;
@@ -2642,14 +2686,16 @@ async fn test_and_merge(
 }
 
 /// Why what the batch tested no longer stands: the trunk moved, or one of its units changed.
-fn stale(trunk_sha: &str, units: &[Unit], batch: &Batch) -> Option<String> {
+fn stale(trunk_sha: &str, units: &[Unit], batch: &Batch, queue: &Labels) -> Option<String> {
     if trunk_sha != batch.trunk_sha {
         return Some("the trunk moved outside the queue".into());
     }
+    let mut currents = Vec::new();
     for (tested, _) in &batch.steps {
         let Some(current) = units.iter().find(|u| u.number == tested.number) else {
             return Some(format!("{} left the queue", tested.refs()));
         };
+        currents.push(current);
         if current.prs() != tested.prs() {
             return Some(format!("the stack of {} changed", tested.refs()));
         }
@@ -2662,7 +2708,23 @@ fn stale(trunk_sha: &str, units: &[Unit], batch: &Batch) -> Option<String> {
             return Some(format!("{} is on hold: {hold}", tested.refs()));
         }
     }
+    // Its draft PR's checks ran with the labels it carries, which a repo's CI can read.
+    if carried_labels(currents, queue) != batch.labels {
+        return Some("the labels of its PRs changed".into());
+    }
     None
+}
+
+/// The labels a batch's draft PR carries from `units`: every label of their PRs but the queue's
+/// own, sorted.
+fn carried_labels<'a>(units: impl IntoIterator<Item = &'a Unit>, queue: &Labels) -> Vec<String> {
+    let set: BTreeSet<&String> = units
+        .into_iter()
+        .flat_map(|unit| &unit.layers)
+        .flat_map(|pr| &pr.labels)
+        .filter(|l| ![&queue.trigger, &queue.priority, &queue.failed].contains(l))
+        .collect();
+    set.into_iter().cloned().collect()
 }
 
 /// Merges the units of a batch that passed, in its order: a stack all at once. Each merge must
@@ -2678,11 +2740,26 @@ async fn merge_batch(
     batch: &Batch,
 ) -> Result<()> {
     let repo = &key.repo;
-    for (tested, step) in &batch.steps {
+    let queue = settings.labels();
+    // Each unit as it was read just before its merge: with the rest, the labels the batch's
+    // checks must still have run with.
+    let mut merged: Vec<Unit> = Vec::new();
+    for (i, (tested, step)) in batch.steps.iter().enumerate() {
         let now = tested.refreshed(gh, repo).await?;
         if !now.has_label(&settings.label) || now.branch_heads(gh, repo).await? != head_shas(tested)
         {
             let why = "the PR changed before its merge";
+            record_all(ctx, key, &tested.prs(), "batch-stopped", why).await?;
+            return Ok(());
+        }
+        let rest = try_join_all(
+            batch.steps[i + 1..]
+                .iter()
+                .map(|(u, _)| u.refreshed(gh, repo)),
+        )
+        .await?;
+        if carried_labels(merged.iter().chain([&now]).chain(&rest), &queue) != batch.labels {
+            let why = "the labels of its PRs changed before its merge";
             record_all(ctx, key, &tested.prs(), "batch-stopped", why).await?;
             return Ok(());
         }
@@ -2700,8 +2777,8 @@ async fn merge_batch(
         match merge_allowed(gh, settings, key, snap, number, head, MERGE_RETRIES).await? {
             MergeOutcome::Merged { sha } => {
                 let tree = gh.commit_tree(repo, &sha).await?;
-                let merged = Outcome::Merged(sha.clone());
-                finish(ctx, settings, gh, key, lane, tested, merged).await?;
+                let outcome = Outcome::Merged(sha.clone());
+                finish(ctx, settings, gh, key, lane, tested, outcome).await?;
                 if tree != step.tree {
                     let why = format!(
                         "the trunk came out as tree {tree}, not the batch's {}",
@@ -2710,6 +2787,7 @@ async fn merge_batch(
                     record_all(ctx, key, &tested.prs(), "diverged", &why).await?;
                     return Ok(());
                 }
+                merged.push(now);
             }
             MergeOutcome::Rejected(r) => {
                 let reason = Outcome::Ejected(EjectReason::MergeRejected(r));
