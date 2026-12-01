@@ -574,7 +574,8 @@ impl Job<'_> {
         match outcome {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
-            Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
+            Outcome::Failed(why) => bail!("the agent failed: {why}"),
+            Outcome::TimedOut(why) => return Err(AgentTimedOut(why.clone()).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");

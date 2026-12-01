@@ -3830,6 +3830,8 @@ impl JobSandbox<'_> {
             Ok(Ok(sha)) => Event::Fixed { head: sha },
             Ok(Err(event)) => event,
             Err(e) if Outdated::caused(&e) => Event::HeadMoved,
+            // Not the PR's failure: the caller runs it again.
+            Err(e) if AgentTimedOut::caused(&e) => return Err(e),
             Err(e) => {
                 let reason = format!("{e:#}");
                 match proposed_title(&reason, may_retitle) {

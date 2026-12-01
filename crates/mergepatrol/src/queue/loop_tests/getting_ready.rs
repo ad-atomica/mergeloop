@@ -1242,6 +1242,44 @@ async fn a_failure_the_lane_finds_is_fixed_off_it_then_merges() {
 }
 
 #[tokio::test]
+async fn a_fix_whose_agent_runs_out_of_time_runs_again_not_ejected() {
+    let world = World::one_pr("feature.txt", "other.txt").await;
+    world.gh.with_mut(|s| {
+        s.checks.insert("ci".into(), CheckState::Failed);
+        let passed = BTreeMap::from([("ci".to_owned(), CheckState::Passed)]);
+        s.checks_on.insert(s.head(1), passed);
+    });
+    let _drain = world.drain().await;
+    world.tick().await;
+    assert_eq!(world.lane(), [(1, "Held(PrepFixing)".into())]);
+
+    let rebased = world.branch("pr-1");
+    world.gh.with_mut(|s| {
+        s.checks.insert("ci".into(), CheckState::Passed);
+        let failed = BTreeMap::from([("ci".to_owned(), CheckState::Failed)]);
+        s.checks_on.insert(rebased, failed);
+    });
+    // Off the lane, then in it.
+    *world.agent.agent_times_out.lock().unwrap() = 2;
+    let mut failed_ticks = 0;
+    let since = Instant::now();
+    while world.merged().is_empty() {
+        assert!(
+            since.elapsed() < SETTLES_WITHIN,
+            "stuck: {:?}",
+            world.kinds(1)
+        );
+        if let Err(e) = world.try_tick().await {
+            assert!(AgentTimedOut::caused(&e), "{e:#}");
+            failed_ticks += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(failed_ticks, 1, "the fix ran out of time, and ran again");
+    assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
+}
+
+#[tokio::test]
 async fn a_review_s_findings_go_back_to_the_author_and_are_never_fixed() {
     let world = World::one_pr("feature.txt", "other.txt").await;
     world.review_on();
