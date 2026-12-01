@@ -101,6 +101,13 @@ struct State {
     /// The titles of the draft PRs opened, and the branches deleted.
     drafts: Vec<String>,
     deleted: Vec<String>,
+    /// Each draft PR's labels, by its number.
+    draft_labels: HashMap<PrNumber, Vec<String>>,
+    /// The branch each draft PR heads, in the order they opened.
+    draft_heads: Vec<String>,
+    /// Each workflow run a draft PR started, as it opened or as its branch moved: the commit,
+    /// and the labels its event carried.
+    draft_runs: Vec<(String, Vec<String>)>,
     /// The labels the repo has.
     repo_labels: Vec<String>,
     /// Each stack's PRs, bottom to top.
@@ -660,6 +667,17 @@ impl GitHub for Fake {
         Ok(())
     }
 
+    async fn fast_forward_branch(&self, _: &RepoName, branch: &str, sha: &str) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        assert!(s.branches.contains_key(branch), "{branch} is missing");
+        s.branches.insert(branch.into(), sha.into());
+        if let Some(i) = s.draft_heads.iter().position(|h| h == branch) {
+            let labels = s.draft_labels.get(&(1001 + i as PrNumber)).cloned();
+            s.draft_runs.push((sha.into(), labels.unwrap_or_default()));
+        }
+        Ok(())
+    }
+
     async fn merge_into_branch(
         &self,
         _: &RepoName,
@@ -698,6 +716,9 @@ impl GitHub for Fake {
         let mut s = self.state.lock().unwrap();
         assert!(s.branches.contains_key(head) && (base == "main" || s.branches.contains_key(base)));
         s.drafts.push(title.into());
+        s.draft_heads.push(head.into());
+        let run = (s.branches[head].clone(), Vec::new());
+        s.draft_runs.push(run);
         Ok(1000 + s.drafts.len() as PrNumber)
     }
 
@@ -714,7 +735,10 @@ impl GitHub for Fake {
 
     async fn add_label(&self, _: &RepoName, number: PrNumber, label: &str) -> Result<()> {
         let mut s = self.state.lock().unwrap();
-        s.prs.get_mut(&number).unwrap().labels.push(label.into());
+        match s.prs.get_mut(&number) {
+            Some(pr) => pr.labels.push(label.into()),
+            None => s.draft_labels.entry(number).or_default().push(label.into()),
+        }
         Ok(())
     }
 
@@ -4217,6 +4241,35 @@ fn prs(numbers: &[PrNumber]) -> impl FnOnce(&mut State) {
             s.add_pr(n);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_pr_runs_its_checks_with_the_labels_its_prs_carry() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+    }));
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(run.merged(), [1, 2]);
+    let (draft_labels, runs) = run
+        .gh
+        .with(|s| (s.draft_labels.clone(), s.draft_runs.clone()));
+    assert_eq!(
+        draft_labels[&1001],
+        ["breaking-api"],
+        "never the queue's own labels"
+    );
+    // The run at the batch's head, which the queue waits on, saw the label.
+    let head = "mergeloop/batch-1-2@t-1-2".to_string();
+    assert_eq!(
+        runs.last(),
+        Some(&(head.clone(), vec!["breaking-api".into()]))
+    );
+    assert!(runs[..runs.len() - 1].iter().all(|(sha, _)| *sha != head));
 }
 
 #[tokio::test(start_paused = true)]

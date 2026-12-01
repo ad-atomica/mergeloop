@@ -2484,6 +2484,47 @@ async fn build_batch(
     Ok(Some(batch))
 }
 
+/// Opens the batch's draft PR with every label its PRs carry, other than the queue's own, since
+/// a repo's CI can read them, as one that skips a check for a PR labeled to allow what it checks.
+/// A workflow reads the labels its event had, and the PR's first run starts as it opens, so with
+/// labels to carry the PR opens on the batch's first merge and moves to its head once labeled.
+async fn open_batch_pr(
+    gh: &dyn GitHub,
+    repo: &RepoName,
+    settings: &RepoSettings,
+    key: &LaneKey,
+    batch: &Batch,
+    title: &str,
+    body: &str,
+) -> Result<PrNumber> {
+    let queue = settings.labels();
+    let carried: BTreeSet<&str> = batch
+        .steps
+        .iter()
+        .flat_map(|(unit, _)| &unit.layers)
+        .flat_map(|pr| &pr.labels)
+        .map(String::as_str)
+        .filter(|l| *l != queue.trigger && *l != queue.priority && *l != queue.failed)
+        .collect();
+    if carried.is_empty() {
+        return gh
+            .open_draft_pr(repo, &batch.branch, &key.trunk, title, body)
+            .await;
+    }
+    let head = &batch.steps.last().expect("a batch has PRs").1.sha;
+    gh.delete_branch(repo, &batch.branch).await?;
+    gh.create_branch(repo, &batch.branch, &batch.steps[0].1.sha)
+        .await?;
+    let draft = gh
+        .open_draft_pr(repo, &batch.branch, &key.trunk, title, body)
+        .await?;
+    for label in carried {
+        gh.add_label(repo, draft, label).await?;
+    }
+    gh.fast_forward_branch(repo, &batch.branch, head).await?;
+    Ok(draft)
+}
+
 /// How a batch's checks ended.
 enum Tested {
     Passed,
@@ -2559,9 +2600,7 @@ async fn test_and_merge(
                 "MergeLoop tests these PRs together, then merges them one by one. It closes this PR when it is done: do not merge it.\n\n{}",
                 list.join("\n")
             );
-            let draft = gh
-                .open_draft_pr(repo, &batch.branch, &key.trunk, &title, &body)
-                .await?;
+            let draft = open_batch_pr(gh, repo, settings, key, batch, &title, &body).await?;
             lane.batch_pr = Some(draft);
             ctx.store.save_lane(key, lane).await?;
             try_join_all(batch.steps.iter().map(|(unit, _)| async move {
