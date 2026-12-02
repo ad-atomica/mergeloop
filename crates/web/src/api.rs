@@ -218,6 +218,7 @@ impl EntryView {
             layers,
             heads: _,
             recheck: _,
+            labeled: _,
         } = e;
         let stack = std::mem::take(&mut pr.stack);
         let stage = state.stage().map(StageView::from);
@@ -3046,6 +3047,7 @@ mod tests {
             layers: Vec::new(),
             heads: Vec::new(),
             recheck: None,
+            labeled: Vec::new(),
         }
     }
 

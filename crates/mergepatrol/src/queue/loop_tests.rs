@@ -2084,6 +2084,7 @@ async fn a_pr_the_lane_is_running_gets_no_job_off_it() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.activate(1);
     let key = LaneKey {
@@ -2299,6 +2300,7 @@ async fn a_recheck_cut_short_stays_in_the_lane() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.activate(1);
     lane.set_recheck(1, head.clone(), vec!["ci".into()]);
@@ -3838,6 +3840,7 @@ async fn a_recheck_holds_across_a_restart() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.set_recheck(1, format!("{head}-c"), vec!["ci".into()]);
     let key = LaneKey {
@@ -5809,6 +5812,7 @@ async fn failed_checks_retry_only_a_different_head_ci_finished_on_with_retained_
         (Some("old"), "new", FAILED, CheckState::Pending, false),
         (Some("old"), "new", "manual-hold", CheckState::Passed, false),
     ] {
+        let optional = ("preview".to_owned(), CheckState::Pending);
         let run = Run::new(Fake::new(|s| {
             s.add_pr(1);
             let pr = s.prs.get_mut(&1).unwrap();
@@ -5816,6 +5820,7 @@ async fn failed_checks_retry_only_a_different_head_ci_finished_on_with_retained_
             pr.head_ref_oid = current_head.into();
             s.required = vec!["ci".into(), "heavy".into()];
             s.checks.insert("ci".into(), check);
+            s.checks.insert(optional.0.clone(), optional.1);
         }));
         if let Some(head) = old_head {
             run.store.retry_heads.lock().unwrap().insert(1, head.into());
@@ -5871,37 +5876,43 @@ async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_on
         .unwrap();
     assert!(run.labels(1).contains(&TRIGGER.to_owned()));
     assert!(read.units[0].layers.iter().all(|pr| pr.has_label(TRIGGER)));
-    let key = LaneKey {
-        installation_id: 1,
-        repo: repo(),
-        trunk: "main".into(),
-    };
-    let mut lane = Lane::default();
-    lane.entries.push(mergepatrol_core::Entry {
-        number: 10,
-        priority: false,
-        state: EntryState::Waiting,
-        summary: Default::default(),
-        layers: vec![1, 2],
-        heads: vec![],
-        recheck: None,
-    });
-    run.store.save_lane(&key, &lane).await.unwrap();
-    run.gh
-        .state
-        .lock()
-        .unwrap()
-        .prs
-        .get_mut(&1)
-        .unwrap()
-        .labels
-        .clear();
-    let read = read_repo(&run.ctx, &*run.gh, &repo())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(read.units.is_empty());
-    assert!(!run.labels(2).contains(&TRIGGER.to_owned()));
+
+    // A lane saved before the queue kept which layers were labeled reads as no removal.
+    for (saved, leaves) in [(vec![], false), (vec![1, 2], true)] {
+        let run = Run::new(Fake::new(|s| s.add_stack(10, &[1, 2], &[2])));
+        let key = LaneKey {
+            installation_id: 1,
+            repo: repo(),
+            trunk: "main".into(),
+        };
+        let mut lane = Lane::default();
+        lane.entries.push(mergepatrol_core::Entry {
+            number: 10,
+            priority: false,
+            state: EntryState::Waiting,
+            summary: Default::default(),
+            layers: vec![1, 2],
+            heads: vec![],
+            recheck: None,
+            labeled: saved.clone(),
+        });
+        run.store.save_lane(&key, &lane).await.unwrap();
+        let read = read_repo(&run.ctx, &*run.gh, &repo())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.units.is_empty(), leaves, "{saved:?}");
+        assert_eq!(
+            run.labels(2).contains(&TRIGGER.to_owned()),
+            !leaves,
+            "{saved:?}"
+        );
+        assert_eq!(
+            run.labels(1).contains(&TRIGGER.to_owned()),
+            !leaves,
+            "{saved:?}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -776,9 +776,17 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
         // PR with the trigger label, which this PR lost when it was ejected.
         let rules = gh.branch_rules(repo, &pr.base_ref_name).await?;
         let checks = gh.checks(repo, &pr.head_ref_oid).await?;
+        // An optional status still pending, as a deploy preview, does not hold it.
+        let required_running = match rules.checks.is_empty() {
+            true => checks.by_name.values().any(|s| *s == CheckState::Pending),
+            false => rules
+                .checks
+                .iter()
+                .any(|n| checks.by_name.get(n) == Some(&CheckState::Pending)),
+        };
         if checks.by_name.is_empty()
             || checks.verdict(&rules.checks).0 == CheckState::Failed
-            || checks.by_name.values().any(|s| *s == CheckState::Pending)
+            || required_running
         {
             continue;
         }
@@ -1507,6 +1515,15 @@ async fn sync_lane(
             },
             layers: if unit.stacked { unit.prs() } else { Vec::new() },
             pin,
+            labeled: match unit.stacked {
+                true => unit
+                    .layers
+                    .iter()
+                    .filter(|pr| pr.has_label(&labels.trigger))
+                    .map(|pr| pr.number)
+                    .collect(),
+                false => Vec::new(),
+            },
         });
     }
 
@@ -1519,6 +1536,7 @@ async fn sync_lane(
             summary: e.summary.clone(),
             layers: e.layers.clone(),
             pin: None,
+            labeled: e.labeled.clone(),
         });
     }
 
@@ -1983,8 +2001,8 @@ pub(crate) async fn units(
 
 /// Puts `trigger` on every layer of each stack in `units`, so a workflow that runs its checks
 /// only on a PR with the label runs them on each layer the stack merges. A layer the stack's
-/// queue entry in `lanes` had, now without the label, had it taken off by a person: the stack
-/// leaves the queue, and its other layers lose the label too.
+/// queue entry in `lanes` saved as labeled, now without the label, had it taken off by a person:
+/// the stack leaves the queue, and its other layers lose the label too.
 async fn label_layers(
     gh: &dyn GitHub,
     repo: &RepoName,
@@ -2005,7 +2023,7 @@ async fn label_layers(
             .iter()
             .flat_map(|(_, lane)| &lane.entries)
             .filter(|e| e.number == unit.number)
-            .flat_map(|e| e.layers.clone())
+            .flat_map(|e| e.labeled.clone())
             .collect();
         let unlabeled = |pr: &PullRequest| !pr.has_label(trigger);
         if unit
