@@ -6,6 +6,7 @@ name: cli
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
     paths: ["crates/cli/**", "crates/resolver/**", "crates/core/**", "crates/git/**", "Cargo.lock", ".github/workflows/cli.yml"]
   push:
     branches: [main]
@@ -15,12 +16,17 @@ on:
 permissions:
   contents: read
 
+# A push to main has its own group, so a later commit never cancels an earlier one. Another label's
+# event gets its own group: it must not cancel a queued run in progress.
 concurrency:
-  group: cli-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: cli-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}
+  cancel-in-progress: true
 
 jobs:
   build:
+    # A draft runs nothing; a PR builds once it is queued (`label` in .mergepatrol/mergepatrol.yml), or
+    # from a fork, which cannot be queued.
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) }}
     strategy:
       matrix:
         include:
@@ -51,7 +57,7 @@ jobs:
 
   # One rolling prerelease, as the menu bar app has, so a v* release stays Latest.
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10

@@ -1,20 +1,55 @@
 # Checks every PR and every push to main: the dashboard, then the Rust workspace, which embeds it.
+#
+# A draft runs nothing. A ready PR runs `lint`. `test` runs once the PR carries the MergeLoop queue
+# label (`label` in .mergepatrol/mergepatrol.yml), which MergeLoop sets after it rebases, so the run
+# tests the tree that merges; a fork PR runs it too, as nobody on a fork can queue it. The required
+# check `check` is a commit status that only such a run on this repository posts: an unqueued PR has
+# no status of that name, so GitHub and MergeLoop read it as still expected, never as skipped. A
+# push to main runs everything: runners are free here, and it catches a broken main.
 name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A push to main has its own group, so a later commit never cancels an earlier one. Another label's
+# event gets its own group: it must not cancel a queued run in progress.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}
+  cancel-in-progress: true
 
 jobs:
-  check:
+  lint:
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: ui
+        working-directory: ui
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  test:
+    if: ${{ (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
@@ -41,11 +76,7 @@ jobs:
           pnpm check
           pnpm build
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The daemon's confinement tests run under bubblewrap, and fail rather than skip without it.
       # Where Ubuntu 24.04's AppArmor refuses unprivileged user namespaces, which bubblewrap
       # needs, the sysctl lifts that. A runner without AppArmor has no such key.
@@ -60,3 +91,35 @@ jobs:
           MERGELOOP_REQUIRE_SANDBOX: "1"
       # `cargo test` regenerates the API types in ui/src/api. A diff means they were not committed.
       - run: git diff --exit-code ui/src/api
+
+  # The required `check`. On a PR from this repository it is the commit status `check`, posted only
+  # by a run that tested the change, so the job itself is named `check gate`. Elsewhere (a fork, which
+  # cannot write statuses, or main) the job is `check`.
+  check:
+    name: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && 'check gate' || 'check' }}
+    if: ${{ always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name != github.repository || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) }}
+    needs: [lint, test]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - id: gate
+        env:
+          RESULTS: ${{ needs.lint.result }} ${{ needs.test.result }}
+        run: |
+          ok=ok
+          for r in $RESULTS; do [ "$r" = success ] || ok=fail; done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Report check as a commit status
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/report-gate.sh check "${{ steps.gate.outputs.ok }}" "Tested in run ${{ github.run_id }}"
+      - name: Fail when the gate did not pass
+        if: ${{ steps.gate.outputs.ok != 'ok' }}
+        run: exit 1
