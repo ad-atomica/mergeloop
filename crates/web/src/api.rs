@@ -1265,7 +1265,7 @@ pub(crate) async fn queue_pull(
     let id = caller.repo(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let gh = installation(&app, id).await?;
-    open(number, &gh.pull_request(&repo, number).await?.state)?;
+    open(number, gh.pull_state(&repo, number).await?)?;
     queue(&app, &gh, &token, &repo, number, body.priority).await?;
     tracing::info!(installation = id, %repo, number, priority = body.priority, "queued from the dashboard");
     let state = app.store.repo_state(id, &repo).await?;

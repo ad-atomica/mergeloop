@@ -1267,6 +1267,18 @@ impl Installation {
             .to_owned())
     }
 
+    /// Whether the PR is `OPEN`, `CLOSED` or `MERGED`, as GraphQL names them: one cheap read.
+    pub async fn pull_state(&self, repo: &RepoName, number: PrNumber) -> Result<&'static str> {
+        let pr: Value = self
+            .rest(Method::GET, &format!("/repos/{repo}/pulls/{number}"), None)
+            .await?;
+        Ok(match (pr["merged_at"].is_null(), pr["state"].as_str()) {
+            (false, _) => "MERGED",
+            (true, Some("closed")) => "CLOSED",
+            (true, _) => "OPEN",
+        })
+    }
+
     /// The merge commit of the PR, if it merged at `head`.
     pub async fn merged_as(
         &self,
