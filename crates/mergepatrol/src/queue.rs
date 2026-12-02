@@ -2025,9 +2025,9 @@ async fn exit_left(
             tracing::info!(repo = %key.repo, pr = n, outcome = "dequeued", "already left the queue");
             continue;
         }
-        let pr = gh.pull_request(&key.repo, n).await?;
-        match pr.state.as_str() {
-            "MERGED" => {
+        // A PR GitHub cannot show, as one of a deleted branch, left without merging.
+        match gh.pull_request(&key.repo, n).await {
+            Ok(pr) if pr.state == "MERGED" => {
                 let sha = gh.merged_as(&key.repo, n, &pr.head_ref_oid).await?;
                 exit(
                     ctx,
