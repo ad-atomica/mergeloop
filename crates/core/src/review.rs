@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::{Hold, PrNumber, RepoName};
 
 /// What a finding is about. Some kinds hurt more when they are wrong, so each has its own bar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// Auth, secrets, crypto, input that crosses a trust boundary.
@@ -22,6 +24,7 @@ pub enum Kind {
     Dependencies,
     /// Routes, exported types, CLI flags, config keys: what others build on.
     PublicApi,
+    #[default]
     Other,
 }
 
@@ -270,6 +273,9 @@ pub struct Finding {
     /// `f1`, `f2`, … in the review's order.
     #[serde(default)]
     pub id: String,
+    /// One the agent leaves out reads as `other`, as it does when it reports again a finding it
+    /// sent back: a missing kind costs the finding its bar, never the review.
+    #[serde(default)]
     pub kind: Kind,
     pub title: String,
     /// The file and the line, on the PR's side, it is about. A finding about the whole PR has
