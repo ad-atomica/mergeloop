@@ -2,9 +2,9 @@
 
 export type StackView = { 
 /**
- * The stack's number, as the queue lists it.
+ * GitHub's id of the stack, which is no PR number.
  */
-number: number, 
+id: number, 
 /**
  * Its PRs, bottom to top.
  */

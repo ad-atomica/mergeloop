@@ -2171,7 +2171,7 @@ mod tests {
                     "priority": false,
                     "stage": null,
                     "position": 3,
-                    "stack": { "number": 7, "layers": [6, 7] },
+                    "stack": { "id": 7, "layers": [6, 7] },
                     "batch_pr": null,
                 },
                 "merged": null,

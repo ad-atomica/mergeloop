@@ -190,8 +190,8 @@ pub enum HoldReasonView {
 #[derive(Clone, Serialize, TS)]
 #[ts(export)]
 pub struct StackView {
-    /// The stack's number, as the queue lists it.
-    pub number: u32,
+    /// GitHub's id of the stack, which is no PR number.
+    pub id: u32,
     /// Its PRs, bottom to top.
     pub layers: Vec<u32>,
 }
@@ -406,7 +406,7 @@ pub(crate) async fn statuses(
                     priority: e.priority,
                     position: place as u32 + 1,
                     stack: (!e.layers.is_empty()).then(|| StackView {
-                        number: e.number as u32,
+                        id: e.number as u32,
                         layers: e.layers.iter().map(|n| *n as u32).collect(),
                     }),
                     batch_pr: batch_pr

@@ -4072,6 +4072,7 @@ async fn a_held_pr_merged_outside_mergeloop_says_so() {
     });
     run.tick().await;
     assert_eq!(last_comment(&run), "Merged outside MergeLoop as abc123.");
+    assert_eq!(run.kinds(1).last().unwrap(), "merged");
 }
 
 #[tokio::test(start_paused = true)]
