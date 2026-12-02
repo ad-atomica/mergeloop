@@ -36,7 +36,7 @@ MergeLoop rebases the PR onto its base branch, and may test it in a batch with o
 
 A PR from a fork merges only as it was when the label went on: a push to it after that takes it out of the queue, until a maintainer adds `<label>` again. It never joins a batch, gets no agent, and is ejected on a conflict or a failed check. MergeLoop can push its rebase only while the author allows edits by maintainers.
 
-A stack is one item of the queue. The label on any of its PRs queues the whole stack, and the stack waits until every PR in it is ready. MergeLoop rebases every layer when the stack is behind, and merges the stack all at once: every PR, or none. When it ejects a stack, every PR in it gets `<label>:failed`.
+A stack is one item of the queue. The label on any of its PRs queues the whole stack: MergeLoop puts the label on every PR in it, so checks your CI runs only on a labeled PR run on each, and taking it off any one takes the stack out of the queue. The stack waits until every PR in it is ready. MergeLoop rebases every layer when the stack is behind, and merges the stack all at once: every PR, or none. When it ejects a stack, every PR in it gets `<label>:failed`.
 
 The rebase rewrites the PR branch, and a fix adds a commit to it. While the PR is queued, MergeLoop brings in its base branch: leave the rebase onto the base, and any conflict with it, to MergeLoop, even when GitHub shows the PR as conflicting. Before pushing more commits to a queued PR, fetch its branch and rebase only your new commits onto that remote branch. A push to a queued PR makes MergeLoop start the PR over: its review, and any conflict it was resolving.
 
@@ -48,7 +48,7 @@ MergeLoop keeps one comment on each queued PR up to date, from the moment it joi
 - **Getting ready to merge**: MergeLoop settles a conflict, waits for the checks and fixes failed ones. The comment does not change from one step to the next: `pull_status` over MCP says which step it is at.
 - **On hold**: the PR is a draft, waits for a required review, or has changes requested. MergeLoop comments the reason on the PR. It keeps its place, and runs once GitHub shows it ready.
 - **Under review**: with automatic review on, as it is by default, an agent reviews the PR before it takes its place in line. What it is sure should change it sends back to the PR's author, which is you if you built it, as review comments on their lines. The PR goes on once every review thread on it is resolved, with no human approval. It asks a human only about what the author can't settle: a call on scope or product, access, a change outside the repo. `get_agent_review` over MCP reads the review. If you pushed or queued the PR, work the review as "After you queue" says, but never answer it.
-- **Ejected**: the rebase, the checks or the merge failed, and the comment says which. The trigger label is gone and `<label>:failed` is on. Fix the cause, push, then add `<label>` again.
+- **Ejected**: the rebase, the checks or the merge failed, and the comment says which. The trigger label is gone and `<label>:failed` is on. Fix the cause and push. After failed checks, MergeLoop queues it again on its own once CI on the new head finishes with no required check failed; after any other ejection, add `<label>` again.
 - **Merged**: done. The queue labels are removed.
 - **Left the queue**: the label was removed, the PR was closed, or it was merged outside MergeLoop. Nothing is queued.
 

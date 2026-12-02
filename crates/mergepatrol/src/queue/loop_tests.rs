@@ -5799,7 +5799,7 @@ async fn a_stack_layer_gets_its_own_missing_check_clock() {
 mod status_comment_regression;
 
 #[tokio::test(start_paused = true)]
-async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() {
+async fn failed_checks_retry_only_a_different_head_ci_finished_on_with_retained_intent() {
     for (old_head, current_head, label, check, retry) in [
         (Some("old"), "new", FAILED, CheckState::Passed, true),
         (Some("same"), "same", FAILED, CheckState::Passed, false),
@@ -5814,7 +5814,7 @@ async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() 
             let pr = s.prs.get_mut(&1).unwrap();
             pr.labels = vec![label.into()];
             pr.head_ref_oid = current_head.into();
-            s.required = vec!["ci".into()];
+            s.required = vec!["ci".into(), "heavy".into()];
             s.checks.insert("ci".into(), check);
         }));
         if let Some(head) = old_head {
@@ -5840,6 +5840,68 @@ async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() 
             label == FAILED && !retry
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ejected_pr_waits_for_its_new_heads_workflows_to_finish() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_pr(1);
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.labels = vec![FAILED.into()];
+        pr.head_ref_oid = "new".into();
+        s.required = vec!["ci".into(), "heavy".into()];
+        s.checks.insert("ci".into(), CheckState::Passed);
+        s.queued_workflows.push("new".into());
+    }));
+    run.store
+        .retry_heads
+        .lock()
+        .unwrap()
+        .insert(1, "old".into());
+    read_repo(&run.ctx, &*run.gh, &repo()).await.unwrap();
+    assert!(!run.labels(1).contains(&TRIGGER.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_one_off() {
+    let run = Run::new(Fake::new(|s| s.add_stack(10, &[1, 2], &[2])));
+    let read = read_repo(&run.ctx, &*run.gh, &repo())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.labels(1).contains(&TRIGGER.to_owned()));
+    assert!(read.units[0].layers.iter().all(|pr| pr.has_label(TRIGGER)));
+    let key = LaneKey {
+        installation_id: 1,
+        repo: repo(),
+        trunk: "main".into(),
+    };
+    let mut lane = Lane::default();
+    lane.entries.push(mergepatrol_core::Entry {
+        number: 10,
+        priority: false,
+        state: EntryState::Waiting,
+        summary: Default::default(),
+        layers: vec![1, 2],
+        heads: vec![],
+        recheck: None,
+    });
+    run.store.save_lane(&key, &lane).await.unwrap();
+    run.gh
+        .state
+        .lock()
+        .unwrap()
+        .prs
+        .get_mut(&1)
+        .unwrap()
+        .labels
+        .clear();
+    let read = read_repo(&run.ctx, &*run.gh, &repo())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(read.units.is_empty());
+    assert!(!run.labels(2).contains(&TRIGGER.to_owned()));
 }
 
 #[tokio::test(start_paused = true)]

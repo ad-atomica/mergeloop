@@ -771,9 +771,22 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
         if failed_head.is_empty() || failed_head == pr.head_ref_oid {
             continue;
         }
+        // CI on the new head has finished with no required check failed. A required check CI
+        // never ran on it is the queue's own run to judge, as a check a workflow runs only on a
+        // PR with the trigger label, which this PR lost when it was ejected.
         let rules = gh.branch_rules(repo, &pr.base_ref_name).await?;
         let checks = gh.checks(repo, &pr.head_ref_oid).await?;
-        if checks.by_name.is_empty() || checks.verdict(&rules.checks).0 != CheckState::Passed {
+        if checks.by_name.is_empty()
+            || checks.verdict(&rules.checks).0 == CheckState::Failed
+            || checks.by_name.values().any(|s| *s == CheckState::Pending)
+        {
+            continue;
+        }
+        let running = match checks.workflows_running {
+            Some(running) => running,
+            None => gh.workflows_running(repo, &pr.head_ref_oid).await?,
+        };
+        if running {
             continue;
         }
         gh.add_label(repo, pr.number, &labels.trigger).await?;
@@ -781,7 +794,7 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
         gh.sticky_comment(
             repo,
             pr.number,
-            "The new head passes the required checks. Queued again after the check failure.",
+            "CI on the new head finished with no required check failed. Queued again after the check failure.",
         )
         .await?;
         requeued = true;
@@ -799,6 +812,7 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
     let lanes = ctx.store.repo_lanes(installation, repo).await?;
     ctx.unpinned.keep_labeled(installation, repo, &snap.labeled);
     let units = units(gh, repo, &snap.labeled).await?;
+    let units = label_layers(gh, repo, &labels.trigger, units, &lanes).await?;
     let layers: Vec<PullRequest> = units.iter().flat_map(|u| u.layers.clone()).collect();
     for pr in &layers {
         ctx.jobs
@@ -1963,6 +1977,49 @@ pub(crate) async fn units(
         });
     }
     Ok(units)
+}
+
+/// Puts `trigger` on every layer of each stack in `units`, so a workflow that runs its checks
+/// only on a PR with the label runs them on each layer the stack merges. A layer the stack's
+/// queue entry in `lanes` had, now without the label, had it taken off by a person: the stack
+/// leaves the queue, and its other layers lose the label too.
+async fn label_layers(
+    gh: &dyn GitHub,
+    repo: &RepoName,
+    trigger: &str,
+    units: Vec<Unit>,
+    lanes: &[(String, Lane)],
+) -> Result<Vec<Unit>> {
+    let mut kept = Vec::with_capacity(units.len());
+    for mut unit in units {
+        if !unit.stacked {
+            kept.push(unit);
+            continue;
+        }
+        let queued: Vec<PrNumber> = lanes
+            .iter()
+            .flat_map(|(_, lane)| &lane.entries)
+            .filter(|e| e.number == unit.number)
+            .flat_map(|e| e.layers.clone())
+            .collect();
+        let unlabeled = |pr: &PullRequest| !pr.has_label(trigger);
+        if unit
+            .layers
+            .iter()
+            .any(|pr| unlabeled(pr) && queued.contains(&pr.number))
+        {
+            for pr in unit.layers.iter().filter(|pr| !unlabeled(pr)) {
+                gh.remove_label(repo, pr.number, trigger).await?;
+            }
+            continue;
+        }
+        for pr in unit.layers.iter_mut().filter(|pr| unlabeled(pr)) {
+            gh.add_label(repo, pr.number, trigger).await?;
+            pr.labels.push(trigger.to_owned());
+        }
+        kept.push(unit);
+    }
+    Ok(kept)
 }
 
 async fn record_all(
