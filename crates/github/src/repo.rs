@@ -346,6 +346,15 @@ pub struct TreeEntry {
     pub sha: Option<String>,
 }
 
+/// Whether GitHub gave up on a request for taking too long, which it answers as a 422 that
+/// suggests a smaller one.
+fn timed_out(res: &crate::app::Response) -> bool {
+    res.status == StatusCode::UNPROCESSABLE_ENTITY
+        && res.body["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("timed out"))
+}
+
 /// A merge commit that GitHub made on a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BranchMerge {
@@ -918,24 +927,35 @@ impl Installation {
     }
 
     /// `base_tree` with `entries` applied. No entries, as for an empty commit, is `base_tree`:
-    /// GitHub answers a tree with none "Invalid tree info".
+    /// GitHub answers a tree with none "Invalid tree info". When GitHub times out on a tree
+    /// with many entries, as it says to, the tree is built incrementally: each half of the
+    /// entries on top of the tree the half before made.
     pub async fn create_tree(
         &self,
         repo: &RepoName,
         base_tree: &str,
         entries: &[TreeEntry],
     ) -> Result<String> {
-        if entries.is_empty() {
-            return Ok(base_tree.to_owned());
+        let mut tree = base_tree.to_owned();
+        let mut chunks = vec![entries];
+        while let Some(chunk) = chunks.pop() {
+            if chunk.is_empty() {
+                continue;
+            }
+            let path = format!("/repos/{repo}/git/trees");
+            let body = json!({ "base_tree": tree, "tree": chunk });
+            let res = self.request(Method::POST, &path, Some(body)).await?;
+            if res.status.is_success() {
+                tree = res.body["sha"].as_str().context("tree sha")?.to_owned();
+            } else if timed_out(&res) && chunk.len() > 1 {
+                let (first, rest) = chunk.split_at(chunk.len() / 2);
+                chunks.push(rest);
+                chunks.push(first);
+            } else {
+                anyhow::bail!("POST {path}: {} {}", res.status, res.body);
+            }
         }
-        let r: Value = self
-            .rest(
-                Method::POST,
-                &format!("/repos/{repo}/git/trees"),
-                Some(json!({ "base_tree": base_tree, "tree": entries })),
-            )
-            .await?;
-        Ok(r["sha"].as_str().context("tree sha")?.to_owned())
+        Ok(tree)
     }
 
     /// Creates a commit with no author or committer, so GitHub signs it as the App's bot.
@@ -2027,6 +2047,48 @@ mod tests {
         let tree = gh.create_tree(&repo, "base", &[]).await.unwrap();
         assert_eq!(tree, "base");
         assert!(requests.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tree_github_times_out_on_is_built_in_halves() {
+        let timeout = r#"{"message":"Sorry, your request timed out.  It's likely that your input was too large to process.","status":"422"}"#;
+        let (gh, requests) = fake::serve(vec![
+            (422, "", timeout),
+            (201, "", r#"{"sha":"half1"}"#),
+            (201, "", r#"{"sha":"whole"}"#),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let entries: Vec<TreeEntry> = ["a", "b"]
+            .into_iter()
+            .map(|path| TreeEntry {
+                path: path.into(),
+                mode: "100644".into(),
+                kind: "blob",
+                sha: Some(path.into()),
+            })
+            .collect();
+        let tree = gh.create_tree(&repo, "base", &entries).await.unwrap();
+        assert_eq!(tree, "whole");
+        assert_eq!(requests.lock().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_tree_rejected_for_another_reason_is_not_split() {
+        let invalid = r#"{"message":"Invalid tree info","status":"422"}"#;
+        let (gh, requests) = fake::serve(vec![(422, "", invalid)]).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let entries: Vec<TreeEntry> = ["a", "b"]
+            .into_iter()
+            .map(|path| TreeEntry {
+                path: path.into(),
+                mode: "100644".into(),
+                kind: "blob",
+                sha: Some(path.into()),
+            })
+            .collect();
+        assert!(gh.create_tree(&repo, "base", &entries).await.is_err());
+        assert_eq!(requests.lock().len(), 1);
     }
 
     async fn merge_answered(pr: &'static str) -> (MergeOutcome, Vec<String>) {

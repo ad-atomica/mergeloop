@@ -60,6 +60,13 @@ pub enum EjectReason {
     /// These required checks never reported on the PR's head, `CHECKS_MISSING_FOR` after every
     /// check that did had finished: CI does not run them, as when the PR renames one.
     ChecksMissing(Vec<String>),
+    /// A PR's required checks never reported, and GitHub still shows the PR at `seen`: it did
+    /// not follow the commit `published` that MergeLoop pushed to its branch, so no run started.
+    HeadNotFollowed {
+        number: PrNumber,
+        published: String,
+        seen: String,
+    },
     /// What the queue would have to do to a fork PR, it may not.
     Fork(String),
 }
@@ -85,6 +92,7 @@ impl EjectReason {
             Self::MergeRejected(_) => "merge-rejected",
             Self::ChecksTimedOut(_) => "checks-timed-out",
             Self::ChecksMissing(_) => "checks-missing",
+            Self::HeadNotFollowed { .. } => "head-not-followed",
             Self::Fork(_) => "fork",
         }
     }
@@ -125,6 +133,14 @@ impl std::fmt::Display for EjectReason {
                 "required checks never reported, {} minutes after every other check finished: {}. Does a workflow still run them under that name?",
                 CHECKS_MISSING_FOR.as_secs() / 60,
                 names.join(", ")
+            ),
+            Self::HeadNotFollowed {
+                number,
+                published,
+                seen,
+            } => write!(
+                f,
+                "GitHub did not move #{number} to {published}, which MergeLoop pushed to its branch: it still shows {seen}, so its checks never ran. Push to the branch to make GitHub follow it"
             ),
             Self::Fork(r) => f.write_str(r),
         }

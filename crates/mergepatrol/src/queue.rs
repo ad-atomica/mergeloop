@@ -574,6 +574,7 @@ async fn run_repo(ctx: Arc<Ctx>, gh: Installation, repo: RepoName) {
             installation: gh.id,
             reads: &gh,
             store: ctx.store.as_ref(),
+            unkept: Default::default(),
         },
     };
     loop {
@@ -606,7 +607,13 @@ async fn run_repo(ctx: Arc<Ctx>, gh: Installation, repo: RepoName) {
                 }
             },
         }
-        ctx.wakers.wait(gh.id, &repo, ctx.config.poll).await;
+        // A tick soon after a change read GitHub where it may still show what was before, and
+        // kept nothing of it: it runs again once the change has settled, not a poll later.
+        let wait = match cached.reader.unkept.settles_in() {
+            Some(left) => ctx.config.poll.min(left),
+            None => ctx.config.poll,
+        };
+        ctx.wakers.wait(gh.id, &repo, wait).await;
         tokio::time::sleep_until(started + TICK_GAP).await;
     }
 }
@@ -2773,7 +2780,7 @@ async fn test_and_merge(
             }
             // As a failure: a smaller batch, then the PR alone, runs its checks again.
             (CheckState::Pending, _) if !missing.is_empty() => {
-                break Tested::Failed(EjectReason::ChecksMissing(missing).to_string());
+                break Tested::Failed(EjectReason::ChecksMissing(missing.names()).to_string());
             }
             (CheckState::Pending, names) if opened.elapsed() >= CHECKS_TIMEOUT => {
                 break Tested::Failed(EjectReason::ChecksTimedOut(names).to_string());
@@ -3054,16 +3061,41 @@ struct Unreported(HashMap<(String, String), Instant>);
 impl Unreported {
     /// The required checks, as (head, check), that have gone unreported for `CHECKS_MISSING_FOR`,
     /// counted from no earlier than `published`: empty until then, and once they report.
-    fn missing(&mut self, unreported: Vec<(String, String)>, published: Instant) -> Vec<String> {
+    fn missing(&mut self, unreported: Vec<(String, String)>, published: Instant) -> Missing {
         self.0.retain(|key, _| unreported.contains(key));
         let mut missing = Vec::new();
         for key in unreported {
             let since = (*self.0.entry(key.clone()).or_insert_with(Instant::now)).max(published);
-            if since.elapsed() >= CHECKS_MISSING_FOR && !missing.contains(&key.1) {
-                missing.push(key.1);
+            if since.elapsed() >= CHECKS_MISSING_FOR && !missing.contains(&key) {
+                missing.push(key);
             }
         }
-        missing
+        Missing(missing)
+    }
+}
+
+/// Required checks gone unreported too long, as (head, check).
+struct Missing(Vec<(String, String)>);
+
+impl Missing {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether a check is missing on `head`.
+    fn on(&self, head: &str) -> bool {
+        self.0.iter().any(|(h, _)| h == head)
+    }
+
+    /// The missing checks' names, once each.
+    fn names(self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for (_, name) in self.0 {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 }
 
@@ -3407,7 +3439,23 @@ async fn run_job(
                         }
                         (CheckState::Failed, names) => Event::ChecksFailed(names),
                         (CheckState::Pending, _) if !missing.is_empty() => {
-                            Event::ChecksMissing(missing)
+                            // Checks that never report on a head the PR does not show are not
+                            // renamed: GitHub did not follow the push. Only a layer missing its
+                            // checks is asked: another's stale head ran them all.
+                            let behind =
+                                now.layers.iter().zip(&heads).find(|(pr, head)| {
+                                    &pr.head_ref_oid != *head && missing.on(head)
+                                });
+                            if let Some((pr, published)) = behind {
+                                let (number, seen) = (pr.number, pr.head_ref_oid.clone());
+                                let reason = EjectReason::HeadNotFollowed {
+                                    number,
+                                    published: published.clone(),
+                                    seen,
+                                };
+                                return Ok(Outcome::Ejected(reason));
+                            }
+                            Event::ChecksMissing(missing.names())
                         }
                         (CheckState::Pending, names)
                             if published_at.elapsed() >= CHECKS_TIMEOUT =>

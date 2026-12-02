@@ -3,7 +3,8 @@
 //! `READ_ALL_EVERY`, in case a webhook is lost.
 
 use std::future::Future;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -47,9 +48,36 @@ impl Reads for Installation {
     }
 }
 
-/// Whether a change `changed` ago is old enough for a read now to show it.
-fn settled(changed: Option<Duration>, settle: Duration) -> bool {
-    changed.is_none_or(|c| c >= settle)
+/// When the reads a tick did not keep, for coming too soon after a change, settle: the tick runs
+/// again then, as a read now would show the change.
+#[derive(Default)]
+pub struct Unkept(Mutex<Option<Instant>>);
+
+impl Unkept {
+    /// Whether a read now, of what changed `changed` ago, is kept: not until `settle` has passed.
+    fn keeps(&self, changed: Option<Duration>, settle: Duration) -> bool {
+        let Some(left) = changed
+            .and_then(|c| settle.checked_sub(c))
+            .filter(|left| !left.is_zero())
+        else {
+            return true;
+        };
+        let at = Instant::now() + left;
+        let mut soonest = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        *soonest = Some(soonest.map_or(at, |s| s.min(at)));
+        false
+    }
+
+    /// How long until every read not kept since the last call settles, and forgets them. `None`
+    /// when every read was kept: there is nothing to read again.
+    pub fn settles_in(&self) -> Option<Duration> {
+        let at = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()?;
+        Some(at.saturating_duration_since(Instant::now()))
+    }
 }
 
 /// Reads one installation's repos through the store.
@@ -57,6 +85,7 @@ pub struct Reader<'a> {
     pub installation: u64,
     pub reads: &'a dyn Reads,
     pub store: &'a dyn Store,
+    pub unkept: Unkept,
 }
 
 impl Reader<'_> {
@@ -68,7 +97,7 @@ impl Reader<'_> {
             return Ok(read.value);
         }
         let config = self.reads.config_file(repo).await?;
-        if settled(reads.changed, SETTLE) {
+        if self.unkept.keeps(reads.changed, SETTLE) {
             self.store
                 .save_config_read(self.installation, repo, reads.changes, &config)
                 .await?;
@@ -102,7 +131,7 @@ impl Reader<'_> {
                 }
             };
             let keep = queued(&node, &labels.trigger);
-            if settled(pr.changed, SETTLE) {
+            if self.unkept.keeps(pr.changed, SETTLE) {
                 writes.push(PrWrite {
                     number: pr.number,
                     changes: pr.changes,
@@ -134,7 +163,7 @@ impl Reader<'_> {
         for node in &parts.prs {
             let number = node["number"].as_u64().unwrap_or_default();
             let pr = known(number);
-            if pr.is_none_or(|p| settled(p.changed, SETTLE)) {
+            if pr.is_none_or(|p| self.unkept.keeps(p.changed, SETTLE)) {
                 writes.push(PrWrite {
                     number,
                     changes: pr.map_or(0, |p| p.changes),
@@ -144,7 +173,7 @@ impl Reader<'_> {
         }
         for pr in &reads.prs {
             let read = parts.prs.iter().any(|n| n["number"] == pr.number);
-            if !read && settled(pr.changed, SETTLE) {
+            if !read && self.unkept.keeps(pr.changed, SETTLE) {
                 writes.push(PrWrite {
                     number: pr.number,
                     changes: pr.changes,
@@ -155,7 +184,7 @@ impl Reader<'_> {
         self.store
             .save_pr_reads(self.installation, repo, &writes)
             .await?;
-        if settled(reads.changed, SETTLE) {
+        if self.unkept.keeps(reads.changed, SETTLE) {
             self.store
                 .save_repository_read(
                     self.installation,
@@ -191,7 +220,7 @@ impl Reader<'_> {
             return PullRequest::from_node(node, repository);
         }
         let node = self.reads.pull_request_node(repo, number).await?;
-        if pr.is_none_or(|p| settled(p.changed, SETTLE)) {
+        if pr.is_none_or(|p| self.unkept.keeps(p.changed, SETTLE)) {
             let write = PrWrite {
                 number,
                 changes: pr.map_or(0, |p| p.changes),
@@ -226,7 +255,7 @@ impl Reader<'_> {
             return Ok(value);
         }
         let value = read.await?;
-        if settled(v.changed, settle) {
+        if self.unkept.keeps(v.changed, settle) {
             let json = serde_json::to_value(&value)?;
             self.store
                 .save_github_value(self.installation, repo, &key, v.changes, &json)
@@ -496,6 +525,25 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_tick_reads_again_once_what_it_did_not_keep_settles() {
+        let secs = Duration::from_secs;
+        let unkept = Unkept::default();
+        assert!(unkept.keeps(None, SETTLE));
+        assert!(unkept.keeps(Some(SETTLE), SETTLE));
+        assert_eq!(unkept.settles_in(), None);
+        assert!(!unkept.keeps(Some(secs(3)), SETTLE));
+        // A pull ref settles later than the snapshot: the sooner is when to read again.
+        assert!(!unkept.keeps(Some(secs(3)), PULL_REF_SETTLE));
+        let left = unkept.settles_in().unwrap();
+        assert!(left <= SETTLE - secs(3) && left > secs(6), "{left:?}");
+        assert_eq!(unkept.settles_in(), None);
+        // One whose settle passed before the tick asked still reads again, at once.
+        assert!(!unkept.keeps(Some(SETTLE - Duration::from_millis(1)), SETTLE));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(unkept.settles_in(), Some(Duration::ZERO));
+    }
+
     fn repo() -> RepoName {
         RepoName::parse("o/r").unwrap()
     }
@@ -601,6 +649,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         for _ in 0..3 {
             assert_eq!(
@@ -622,6 +671,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         assert_eq!(numbers(&reader, "mp").await, [1]);
         gh.calls();
@@ -647,6 +697,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         reader.config_file(&repo()).await.unwrap();
         numbers(&reader, "mp").await;
@@ -675,6 +726,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         numbers(&reader, "mp").await;
         gh.calls();
@@ -704,6 +756,7 @@ mod tests {
                 installation: 1,
                 reads: &gh,
                 store: &store,
+                unkept: Unkept::default(),
             },
         };
         store.github_reads(1, &repo()).await.unwrap();
@@ -742,6 +795,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         numbers(&reader, "mp").await;
         gh.calls();
@@ -769,6 +823,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         let reads = Mutex::new(0);
         let read = |key: &'static str, max_age| {
@@ -809,6 +864,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         let direct = || async { anyhow::bail!("read directly") };
         // No snapshot yet, to read its code owners from.
@@ -837,6 +893,7 @@ mod tests {
             installation: 1,
             reads: &gh,
             store: &store,
+            unkept: Unkept::default(),
         };
         numbers(&reader, "mp").await;
         let reads = Mutex::new(0);

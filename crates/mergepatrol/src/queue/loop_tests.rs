@@ -3387,6 +3387,47 @@ fn renamed_sift(run: &Run, pr2: bool) {
     });
 }
 
+#[tokio::test(start_paused = true)]
+async fn missing_checks_on_a_pr_that_did_not_follow_the_publish_say_so() {
+    let run = Run::on_the_lane(Fake::new(sift_required));
+    run.gh.then(|s| {
+        // The branch moved to the published commit, but the PR still shows its old head.
+        s.stale.insert(1, ("old-head".into(), u32::MAX));
+        let both = BTreeMap::from([("ci".to_owned(), CheckState::Passed)]);
+        s.checks_on.insert(s.head(1), both);
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    let comment = last_comment(&run);
+    assert!(
+        comment.contains("still shows old-head") && !comment.contains("Does a workflow"),
+        "{comment}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn missing_checks_are_not_blamed_on_another_layers_stale_head() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_stack(10, &[1, 2], &[1, 2]);
+        s.required = vec!["ci".into(), "sift".into()];
+        s.checks.insert("sift".into(), CheckState::Passed);
+    }));
+    run.gh.then(|s| {
+        // The lower layer followed the publish, without `sift`.
+        s.checks_on
+            .insert(s.head(1), [("ci".into(), CheckState::Passed)].into());
+        // The upper layer's PR lags, but every check ran on its published head.
+        s.stale.insert(2, ("old-upper-head".into(), u32::MAX));
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    let comment = last_comment(&run);
+    assert!(
+        comment.contains("sift") && !comment.contains("old-upper-head"),
+        "{comment}"
+    );
+}
+
 fn sift_required(s: &mut State) {
     s.add_pr(1);
     s.required = vec!["ci".into(), "sift".into()];
