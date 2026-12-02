@@ -1238,6 +1238,7 @@ mod tests {
                     layers: Vec::new(),
                     heads: Vec::new(),
                     recheck: None,
+                    labeled: Vec::new(),
                 }],
                 ..Lane::default()
             };
@@ -2054,6 +2055,7 @@ mod tests {
             layers,
             heads: Vec::new(),
             recheck: None,
+            labeled: Vec::new(),
         };
         let mut lane = Lane {
             entries: vec![entry(10, vec![2, 3])],
@@ -2110,6 +2112,7 @@ mod tests {
             layers,
             heads: Vec::new(),
             recheck: None,
+            labeled: Vec::new(),
         };
         let held = Hold::Layer {
             number: 6,
@@ -2237,6 +2240,7 @@ mod tests {
                 layers: Vec::new(),
                 heads: Vec::new(),
                 recheck: None,
+                labeled: Vec::new(),
             }],
             ..Lane::default()
         };

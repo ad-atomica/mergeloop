@@ -98,7 +98,7 @@ A PR runs alone when its own checks have not passed, when it conflicts with the 
 
 ### Stacks
 
-A stack of PRs, made with `gh stack`, is one item of the queue: the label on any of its PRs queues the whole stack, and MergeLoop merges it all at once, with GitHub's asynchronous merge. Either every PR of the stack merges, or none does. GitHub merges a stack only when the required checks of each of its PRs passed.
+A stack of PRs, made with `gh stack`, is one item of the queue: the label on any of its PRs queues the whole stack, and MergeLoop puts the label on every PR in it, so a check your CI runs only on a labeled PR runs on each layer. Taking the label off any one of them takes the stack out of the queue. MergeLoop merges the stack all at once, with GitHub's asynchronous merge. Either every PR of the stack merges, or none does. GitHub merges a stack only when the required checks of each of its PRs passed.
 
 - The stack gets ready as one item, off the queue, like a single PR: a conflict on any layer rebases the whole stack, and it waits for each layer's checks. A failed check is fixed on the lowest layer it failed on, and the layers above it are rebased onto the fix. The layers share one fix budget.
 - The stack waits while any of its PRs is a draft or waits for a review.
