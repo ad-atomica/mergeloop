@@ -47,7 +47,7 @@ body: |-
     "queue": {
       "trunk": "main", "state": "held",
       "hold": { "reason": "draft", "layer": 6, "message": "#6 is not ready: the PR is a draft" },
-      "priority": false, "position": 3, "stack": { "number": 7, "layers": [6, 7] }, "batch_pr": null
+      "priority": false, "position": 3, "stack": { "id": 7, "layers": [6, 7] }, "batch_pr": null
     },
     "merged": null, "ejected": null
   }

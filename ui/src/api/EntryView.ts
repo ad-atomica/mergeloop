@@ -10,7 +10,15 @@ import type { ReviewDecisionView } from "./ReviewDecisionView";
 import type { ReviewView } from "./ReviewView";
 import type { StageView } from "./StageView";
 
-export type EntryView = { number: number, priority: boolean, state: EntryStateView, 
+export type EntryView = { 
+/**
+ * The PR: for a stack, its top layer, which the queue merges. Never a stack's id.
+ */
+number: number, 
+/**
+ * GitHub's id of the stack, which is no PR number. Null for a PR.
+ */
+stack_id: number | null, priority: boolean, state: EntryStateView, 
 /**
  * Where it is on its way to the trunk. Null while on hold for what is no stage, as a draft.
  */
@@ -37,7 +45,7 @@ detail: string | null,
  */
 hold: HoldView | null, 
 /**
- * A stack's PRs, bottom to top: `number` is the stack's. Empty for a PR.
+ * A stack's PRs, bottom to top. Empty for a PR.
  */
 layers: Array<number>, 
 /**
