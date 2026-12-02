@@ -68,6 +68,9 @@ jobs:
   #   - `lint` passed on the new head. It is the whole-workspace build check (ui check and build,
   #     rustfmt, clippy over every target), so a trunk change to an API the PR calls from a file the
   #     PR does not touch fails it, and this job is then skipped.
+  # The rule is deliberately looser than an unmoved trunk: disjoint files can still interact at
+  # runtime in ways `lint` cannot see. That residual risk is accepted because a queued PR is tested
+  # again, and never carried, on the batch PR that MergeLoop merges from.
   # Every git or API step must succeed; `carried` is set only after `check` is posted.
   carry:
     name: Carry the check verdict
