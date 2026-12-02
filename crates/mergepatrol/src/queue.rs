@@ -2036,9 +2036,11 @@ async fn label_layers(
             }
             continue;
         }
-        for pr in unit.layers.iter_mut().filter(|pr| unlabeled(pr)) {
-            gh.add_label(repo, pr.number, trigger).await?;
-            pr.labels.push(trigger.to_owned());
+        for pr in unit.layers.iter_mut() {
+            if unlabeled(pr) {
+                gh.add_label(repo, pr.number, trigger).await?;
+                pr.labels.push(trigger.to_owned());
+            }
             if pr.has_label(&labels.failed) {
                 gh.remove_label(repo, pr.number, &labels.failed).await?;
                 pr.labels.retain(|l| *l != labels.failed);

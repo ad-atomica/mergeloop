@@ -5869,12 +5869,20 @@ async fn an_ejected_pr_waits_for_its_new_heads_workflows_to_finish() {
 
 #[tokio::test(start_paused = true)]
 async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_one_off() {
-    let run = Run::new(Fake::new(|s| s.add_stack(10, &[1, 2], &[2])));
+    // Queued again by hand after an ejection: the stale `failed` goes from every layer.
+    let run = Run::new(Fake::new(|s| {
+        s.add_stack(10, &[1, 2], &[2]);
+        for n in [1, 2] {
+            s.prs.get_mut(&n).unwrap().labels.push(FAILED.into());
+        }
+    }));
     let read = read_repo(&run.ctx, &*run.gh, &repo())
         .await
         .unwrap()
         .unwrap();
     assert!(run.labels(1).contains(&TRIGGER.to_owned()));
+    assert!(!run.labels(1).contains(&FAILED.to_owned()));
+    assert!(!run.labels(2).contains(&FAILED.to_owned()));
     assert!(read.units[0].layers.iter().all(|pr| pr.has_label(TRIGGER)));
 
     // A lane saved before the queue kept which layers were labeled reads as no removal.
