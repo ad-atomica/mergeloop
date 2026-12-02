@@ -208,8 +208,11 @@ pub enum Outcome {
     /// The agent was not sure, or the failure is not the PR's to fix, and said why. MergeLoop
     /// ejects the PR rather than guess.
     GaveUp(String),
-    /// The run broke: it went over its turns or its time, or the CLI failed.
+    /// The run broke: it went over its turns, or the CLI failed.
     Failed(String),
+    /// The run outlasted its time. That says nothing of the PR: the agent may be slow, or its
+    /// machine may be, so the work is asked again, not ejected.
+    TimedOut(String),
 }
 
 #[async_trait]

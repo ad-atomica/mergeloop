@@ -15,6 +15,8 @@ pub struct Candidate {
     pub layers: Vec<PrNumber>,
     /// A fork PR's head as it was when the label went on: the code a maintainer queued.
     pub pin: Option<String>,
+    /// A stack's PRs that have the trigger label. Empty for a PR.
+    pub labeled: Vec<PrNumber>,
 }
 
 /// What the dashboard shows of a PR, as of the last tick. The queue never reads it.
@@ -149,7 +151,7 @@ impl EntryState {
             EntryState::Waiting | EntryState::Active => Some(Stage::Lane),
             EntryState::Held(hold) => match hold.innermost() {
                 Hold::PrepRebasing => Some(Stage::Rebase),
-                Hold::PrepChecks | Hold::PrepFixing => Some(Stage::Checks),
+                Hold::PrepChecks { .. } | Hold::PrepFixing => Some(Stage::Checks),
                 hold if hold.of_review() => Some(Stage::Review),
                 _ => None,
             },
@@ -176,6 +178,10 @@ pub struct Entry {
     /// a restart, and no other head answers for it.
     #[serde(default)]
     pub recheck: Option<(String, Vec<String>)>,
+    /// A stack's PRs that had the trigger label when the entry was saved: one without it now had
+    /// it taken off. Empty for a PR, and in a lane saved before the queue kept it.
+    #[serde(default)]
+    pub labeled: Vec<PrNumber>,
 }
 
 impl Entry {
@@ -268,6 +274,9 @@ pub struct PendingMerge {
 pub struct BuiltBatch {
     pub trunk_sha: String,
     pub steps: Vec<BatchStep>,
+    /// The labels its draft PR carries from its PRs, sorted.
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 /// One PR or stack of a batch: the head it merged (a stack's top), and the merge commit it made
@@ -324,6 +333,7 @@ impl Lane {
                     e.priority = c.priority;
                     e.summary = c.summary.clone();
                     e.layers = c.layers.clone();
+                    e.labeled = c.labeled.clone();
                     if e.state == EntryState::Active || e.state == hold_state(c) {
                         continue;
                     }
@@ -345,6 +355,7 @@ impl Lane {
                         layers: c.layers.clone(),
                         heads: c.pin.iter().cloned().collect(),
                         recheck: None,
+                        labeled: c.labeled.clone(),
                     });
                     changes.push(LaneChange::Enqueued(c.number));
                     if let Some(reason) = &c.hold {
@@ -506,6 +517,7 @@ mod tests {
             summary: PrSummary::default(),
             layers: Vec::new(),
             pin: None,
+            labeled: Vec::new(),
         }
     }
 
@@ -514,6 +526,7 @@ mod tests {
         let mut lane = Lane::default();
         lane.sync(&[Candidate {
             pin: Some("labeled".into()),
+            labeled: Vec::new(),
             ..c(1)
         }]);
         lane.accept(1, "rebased");
@@ -784,6 +797,7 @@ mod tests {
                 layers: if stacked { vec![7, 8] } else { Vec::new() },
                 heads: Vec::new(),
                 recheck: None,
+                labeled: Vec::new(),
             };
             let status = |n| statuses.iter().find(|(m, _)| *m == n).map(|(_, s)| *s);
             assert_eq!(

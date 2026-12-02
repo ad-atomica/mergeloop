@@ -167,6 +167,7 @@ fn cost_usd(result: &Value) -> Option<f64> {
 fn outcome(ended: Ended, result: Option<&Value>) -> Outcome {
     let (status, stderr) = match ended {
         Ended::Stopped(why) => return Outcome::Failed(why),
+        Ended::TimedOut(why) => return Outcome::TimedOut(why),
         Ended::Exited(status, stderr) => (status, stderr),
     };
     let Some(result) = result else {
@@ -265,6 +266,13 @@ mod tests {
         assert_eq!(
             outcome(Ended::Stopped("Claude went over 3 turns".into()), None),
             Outcome::Failed("Claude went over 3 turns".into())
+        );
+        assert_eq!(
+            outcome(
+                Ended::TimedOut("claude did not finish in 900s".into()),
+                None
+            ),
+            Outcome::TimedOut("claude did not finish in 900s".into())
         );
     }
 

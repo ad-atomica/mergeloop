@@ -172,7 +172,9 @@ pub fn case_run(case: &Case, ran: JobRan) -> CaseRun {
                 .filter_map(|s| s.cost_usd)
                 .reduce(|a, b| a + b);
             let reviewed = match (result.outcome, review) {
-                (JobOutcome::Failed { reason }, _) => failed(reason),
+                (JobOutcome::Failed { reason } | JobOutcome::TimedOut { reason }, _) => {
+                    failed(reason)
+                }
                 (JobOutcome::Done, None) => failed("the job wrote no review".into()),
                 (JobOutcome::Done, Some(r)) => Reviewed::Done {
                     summary: r.summary,
