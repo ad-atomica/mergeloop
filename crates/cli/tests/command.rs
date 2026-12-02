@@ -15,15 +15,25 @@ use mergeloop_cli::session::Secret;
 /// Runs `mergeloop` with `home` as `$HOME`, against the fake, with a `gh` that prints the
 /// fake's GitHub token, and `MERGELOOP_TOKEN` only when given.
 async fn mergeloop(fake: &fake::Server, home: &Path, token: Option<&str>, args: &[&str]) -> Output {
+    gh_prints(home, &format!("echo {}", fake::GITHUB_TOKEN));
+    run(fake, home, token, args).await
+}
+
+/// Puts a `gh` on the PATH of `run` that runs `script`.
+fn gh_prints(home: &Path, script: &str) {
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let gh = bin.join("gh");
-    std::fs::write(&gh, format!("#!/bin/sh\necho {}\n", fake::GITHUB_TOKEN)).unwrap();
+    std::fs::write(&gh, format!("#!/bin/sh\n{script}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+}
+
+async fn run(fake: &fake::Server, home: &Path, token: Option<&str>, args: &[&str]) -> Output {
+    let bin = home.join("bin");
     let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_mergeloop"));
     cmd.args(args)
         .env("HOME", home)
@@ -133,6 +143,65 @@ async fn a_call_says_the_rate_limit_used_up_while_the_server_checks_the_token() 
     assert!(told.contains("resets at 17:46:40Z"), "{out:?}");
     assert!(!told.contains("trying again"), "{out:?}");
     assert_eq!(fake.tools(), ["pull_status"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_token_exits_3_and_says_so_without_asking_again() {
+    let fake = fake::Server::start().await;
+    let home = tempfile::tempdir().unwrap();
+
+    let out = mergeloop(&fake, home.path(), Some("stale"), &["o/r#5"]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        stderr.contains("does not take the GitHub token"),
+        "{stderr}"
+    );
+    assert!(stdout(&out).is_empty(), "{out:?}");
+    assert_eq!(
+        fake.bearers(),
+        ["stale"],
+        "the same token is not sent twice"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_refused_by_next_need_exits_3_with_the_same_sentence() {
+    let fake = fake::Server::start().await;
+    let home = tempfile::tempdir().unwrap();
+    fake.refuse("next_need", "", 401, "GitHub does not take this token.");
+
+    let out = mergeloop(&fake, home.path(), Some(fake::GITHUB_TOKEN), &["o/r#5"]).await;
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    assert!(
+        stderr.contains("does not take the GitHub token"),
+        "{stderr}"
+    );
+    assert!(stdout(&out).is_empty(), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_the_server_refuses_is_read_again_from_gh_once() {
+    let fake = fake::Server::start().await;
+    let home = tempfile::tempdir().unwrap();
+    let count = home.path().join("count");
+    gh_prints(
+        home.path(),
+        &format!(
+            "if [ -e {c} ]; then echo {good}; else touch {c}; echo stale; fi",
+            c = count.display(),
+            good = fake::GITHUB_TOKEN
+        ),
+    );
+
+    let out = run(&fake, home.path(), None, &["o/r#5"]).await;
+
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(fake.bearers()[0], "stale");
+    assert!(fake.bearers()[1..].iter().all(|b| b == fake::GITHUB_TOKEN));
 }
 
 #[tokio::test(flavor = "multi_thread")]

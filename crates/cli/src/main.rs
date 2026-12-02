@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use mergeloop_cli::client::{Client, Server};
+use mergeloop_cli::client::{Client, Server, TOKEN_REFUSED_EXIT, token_refused};
 use mergeloop_cli::daemon::{self, Daemon};
 use mergeloop_cli::land::{PrRef, land, resolve};
 use mergeloop_cli::{login, session};
@@ -32,7 +32,8 @@ PR is 123, owner/name#123, or a PR's URL. Without one, the current branch's PR.
 Do what a need's `brief` says, then run its `then`, until mergeloop exits 10.
 
 Exit codes: 0 a need for you, 10 merged, 11 ejected, 12 waiting on a human (as is a repo
-whose queue does not run: `needs` is `off`, and the brief says why), 2 an error.
+whose queue does not run: `needs` is `off`, and the brief says why), 2 an error, 3 the server
+does not take the GitHub token, even read again from MERGELOOP_TOKEN, a session or `gh`.
 
 A PR and `call` act as the first of: MERGELOOP_TOKEN; the session from `mergeloop login`
 for MERGELOOP_URL's server; `gh auth token`. A session reaches the tools for a whole
@@ -73,7 +74,11 @@ async fn main() -> ExitCode {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("mergeloop: {e:#}");
-            ExitCode::from(2)
+            ExitCode::from(if token_refused(&e) {
+                TOKEN_REFUSED_EXIT
+            } else {
+                2
+            })
         }
     }
 }

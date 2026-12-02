@@ -1,7 +1,7 @@
 //! MergeLoop's MCP endpoint, called as a signed-in user or as a GitHub token's.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -77,7 +77,20 @@ pub(crate) fn http() -> Result<reqwest::Client> {
 pub struct Client {
     http: reqwest::Client,
     server: Server,
-    credential: Arc<Credential>,
+    credential: Arc<Mutex<Arc<Credential>>>,
+    /// How the credential was found, to find it again when the server refuses it. A client made
+    /// with a credential in hand has none.
+    resolve: Option<Resolve>,
+}
+
+/// Finds the credential again.
+#[derive(Clone)]
+struct Resolve(Arc<dyn Fn() -> Result<Credential> + Send + Sync>);
+
+impl std::fmt::Debug for Resolve {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Resolve(..)")
+    }
 }
 
 impl Client {
@@ -85,24 +98,36 @@ impl Client {
         Ok(Client {
             http: http()?,
             server,
-            credential: Arc::new(credential),
+            credential: Arc::new(Mutex::new(Arc::new(credential))),
+            resolve: None,
         })
     }
 
     /// What `mergeloop [PR]` and `mergeloop call` send, the first there is: `MERGELOOP_TOKEN`,
     /// the server's session, or `gh auth token`. The sessions are looked for, and `HOME`
     /// needed, only without `MERGELOOP_TOKEN`.
-    pub fn for_command(server: Server, sessions: impl FnOnce() -> Result<PathBuf>) -> Result<Self> {
-        let credential = match std::env::var("MERGELOOP_TOKEN") {
-            Ok(t) if !t.is_empty() => Credential::GitHub(Secret::new(t)),
-            _ => match session::find(&sessions()?, &server)? {
-                Some(s) => Credential::Session(s),
-                None => Credential::GitHub(Secret::new(gh(&["auth", "token"]).context(
+    /// When the server refuses what was sent, the same sources are read again once, and the call
+    /// is made again if they now give another credential: a `gh` token renewed, or a login made
+    /// in another terminal.
+    pub fn for_command(
+        server: Server,
+        sessions: impl Fn() -> Result<PathBuf> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let at = server.clone();
+        let resolve = Arc::new(move || {
+            match std::env::var("MERGELOOP_TOKEN") {
+            Ok(t) if !t.is_empty() => Ok(Credential::GitHub(Secret::new(t))),
+            _ => match session::find(&sessions()?, &at)? {
+                Some(s) => Ok(Credential::Session(s)),
+                None => Ok(Credential::GitHub(Secret::new(gh(&["auth", "token"]).context(
                     "no MERGELOOP_TOKEN, no `mergeloop login`, and `gh auth token` has none: run `gh auth login`",
-                )?)),
+                )?))),
             },
-        };
-        Client::new(server, credential)
+        }
+        });
+        let mut client = Client::new(server, resolve()?)?;
+        client.resolve = Some(Resolve(resolve));
+        Ok(client)
     }
 
     /// The server's session, for calls that only a signed-in user may make.
@@ -135,10 +160,13 @@ impl Client {
 
     async fn answer(&self, tool: &str, args: Value) -> Result<Answer> {
         let mut failed = 0;
+        let mut resolved = false;
         loop {
             match self.call(tool, &args).await {
                 Ok(answer) => return Ok(answer),
                 Err(Retry::No(e)) => return Err(e),
+                Err(Retry::Refused) if !resolved && self.resolve_again() => resolved = true,
+                Err(Retry::Refused) => return Err(self.refused(tool)),
                 Err(Retry::Yes(e)) if failed + 1 >= RETRIES => return Err(e),
                 Err(Retry::Yes(e)) => {
                     failed += 1;
@@ -151,7 +179,7 @@ impl Client {
 
     /// Ends the session at the server. A GitHub token has nothing to end.
     pub async fn end_session(&self) -> Result<()> {
-        let Credential::Session(session) = &*self.credential else {
+        let Credential::Session(session) = &*self.credential() else {
             return Ok(());
         };
         let url = format!("{}/auth/logout", self.server.url());
@@ -168,16 +196,46 @@ impl Client {
         Ok(())
     }
 
-    fn token(&self) -> &str {
-        match &*self.credential {
-            Credential::Session(s) | Credential::GitHub(s) => s.expose(),
+    fn credential(&self) -> Arc<Credential> {
+        Arc::clone(&self.credential.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn token(&self) -> String {
+        match &*self.credential() {
+            Credential::Session(s) | Credential::GitHub(s) => s.expose().to_owned(),
         }
+    }
+
+    /// Reads the credential's sources again, and keeps what they give when it is not the one
+    /// the server just refused. Whether there is another to try.
+    /// A source that no longer gives a credential, as `gh` signed out, leaves the refusal to
+    /// stand: the user signs in again either way.
+    fn resolve_again(&self) -> bool {
+        let Some(resolve) = &self.resolve else {
+            return false;
+        };
+        let fresh = match (resolve.0)() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                eprintln!("mergeloop: could not read a credential again: {e:#}");
+                return false;
+            }
+        };
+        let same = match (&*self.credential(), &fresh) {
+            (Credential::Session(a), Credential::Session(b))
+            | (Credential::GitHub(a), Credential::GitHub(b)) => a.expose() == b.expose(),
+            _ => false,
+        };
+        if !same {
+            *self.credential.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
+        }
+        !same
     }
 
     /// What a 401 means: the credential is no good, and only the user can make a new one.
     fn refused(&self, tool: &str) -> anyhow::Error {
         let url = self.server.url();
-        match &*self.credential {
+        match &*self.credential() {
             Credential::Session(_) => Refused {
                 tool: tool.to_owned(),
                 status: Some(401),
@@ -186,9 +244,10 @@ impl Client {
                 text: format!("{url} no longer takes your sign-in: run `mergeloop login`"),
             }
             .into(),
-            Credential::GitHub(_) => anyhow!(
+            Credential::GitHub(_) => TokenRefused(format!(
                 "{url} does not take the GitHub token: check MERGELOOP_TOKEN or `gh auth status`"
-            ),
+            ))
+            .into(),
         }
     }
 
@@ -210,7 +269,7 @@ impl Client {
             .map_err(|e| Retry::Yes(anyhow::Error::new(e).context(format!("reach {url}"))))?;
         let status = res.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            return Err(Retry::No(self.refused(tool)));
+            return Err(Retry::Refused);
         }
         let limited = match status {
             reqwest::StatusCode::SERVICE_UNAVAILABLE => retry_after_header(res.headers()),
@@ -259,8 +318,35 @@ impl Client {
             retry_after: result["_meta"]["retry_after"].as_u64(),
             text: text.clone(),
         });
+        // The tool's own refusal of a GitHub token is the same refusal as the server's 401.
+        if refused.as_ref().is_some_and(Refused::needs_sign_in)
+            && matches!(&*self.credential(), Credential::GitHub(_))
+        {
+            return Err(Retry::Refused);
+        }
         Ok(Answer { text, refused })
     }
+}
+
+/// The server does not take the GitHub token, even read again: the command exits
+/// `TOKEN_REFUSED_EXIT`, so a wrapper can mint a new one.
+#[derive(Debug)]
+pub struct TokenRefused(String);
+
+impl std::fmt::Display for TokenRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TokenRefused {}
+
+/// The exit code of a command whose GitHub token the server refuses.
+pub const TOKEN_REFUSED_EXIT: u8 = 3;
+
+/// Whether `e` is the server refusing the GitHub token.
+pub fn token_refused(e: &anyhow::Error) -> bool {
+    e.is::<TokenRefused>()
 }
 
 /// A tool's answer: its text, and why it refused, when it did.
@@ -389,6 +475,8 @@ pub fn unanswered(e: &anyhow::Error) -> bool {
 enum Retry {
     Yes(anyhow::Error),
     No(anyhow::Error),
+    /// The server refused the credential.
+    Refused,
 }
 
 #[cfg(test)]
