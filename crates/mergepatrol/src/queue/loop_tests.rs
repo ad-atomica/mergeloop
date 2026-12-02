@@ -3272,7 +3272,7 @@ async fn a_pr_merged_by_hand_while_queued_leaves_without_a_rebase() {
     assert_eq!(run.rebase.count(), 1);
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "dequeued"]
+        ["enqueued", "rebasing", "published", "merged-outside"]
     );
     assert!(run.lane().is_empty());
 }
@@ -4116,6 +4116,7 @@ async fn a_held_pr_merged_outside_mergeloop_says_so() {
     });
     run.tick().await;
     assert_eq!(last_comment(&run), "Merged outside MergeLoop as abc123.");
+    assert_eq!(run.kinds(1).last().unwrap(), "merged-outside");
 }
 
 #[tokio::test(start_paused = true)]
@@ -5575,7 +5576,10 @@ async fn the_prs_of_a_deleted_branch_leave_its_queue() {
     // Deleting a branch closes the PRs into it.
     run.gh.with_mut(|s| {
         s.branches.remove("release");
-        s.prs.remove(&1);
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.state = "CLOSED".into();
+        // A closed PR is not among the open ones the snapshot reads.
+        pr.labels.clear();
     });
     assert!(matches!(run.tick().await, Ran::Idle));
     assert_eq!(run.exits(), [(1, "dequeued".into(), "PR 1".into())]);

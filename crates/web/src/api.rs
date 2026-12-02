@@ -70,7 +70,10 @@ impl From<Stage> for StageView {
 #[derive(Serialize, TS)]
 #[ts(export)]
 pub struct EntryView {
+    /// The PR: for a stack, its top layer, which the queue merges. Never a stack's id.
     pub number: u32,
+    /// GitHub's id of the stack, which is no PR number. Null for a PR.
+    pub stack_id: Option<u32>,
     pub priority: bool,
     pub state: EntryStateView,
     /// Where it is on its way to the trunk. Null while on hold for what is no stage, as a draft.
@@ -88,7 +91,7 @@ pub struct EntryView {
     pub hold: Option<crate::v1::HoldView>,
     #[serde(flatten)]
     pub pull: PullView,
-    /// A stack's PRs, bottom to top: `number` is the stack's. Empty for a PR.
+    /// A stack's PRs, bottom to top. Empty for a PR.
     pub layers: Vec<u32>,
     /// A stack's PRs as of the last tick, bottom to top. Empty for a PR, and for a stack until
     /// the tick after it was saved without them.
@@ -233,7 +236,8 @@ impl EntryView {
             EntryState::Active => (EntryStateView::Active, None, None),
         };
         EntryView {
-            number: number as u32,
+            number: layers.last().copied().unwrap_or(number) as u32,
+            stack_id: (!layers.is_empty()).then_some(number as u32),
             priority,
             state,
             stage,
@@ -1063,7 +1067,7 @@ pub(crate) async fn history(
         None => &[],
         Some(OutcomeView::Merged) => &["merged"],
         Some(OutcomeView::Ejected) => &["ejected"],
-        Some(OutcomeView::Removed) => &["dequeued", "cancelled"],
+        Some(OutcomeView::Removed) => &["dequeued", "cancelled", "merged-outside"],
     };
     let exits = app
         .store
@@ -1262,6 +1266,7 @@ pub(crate) async fn queue_pull(
     let id = caller.repo(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let gh = installation(&app, id).await?;
+    open(number, gh.pull_state(&repo, number).await?)?;
     queue(&app, &gh, &token, &repo, number, body.priority).await?;
     tracing::info!(installation = id, %repo, number, priority = body.priority, "queued from the dashboard");
     let state = app.store.repo_state(id, &repo).await?;
@@ -1284,6 +1289,20 @@ pub(crate) async fn queue_pull(
         pull.ejected,
         pull.merged,
     )))
+}
+
+/// Refuses a PR that is not open, which no label queues: GitHub says `state` as `OPEN`,
+/// `CLOSED` or `MERGED`.
+fn open(number: u64, state: &str) -> Result<(), ApiError> {
+    let why = match state {
+        "OPEN" => return Ok(()),
+        "MERGED" => "already merged",
+        _ => "closed",
+    };
+    Err(ApiError::Status(
+        StatusCode::CONFLICT,
+        format!("#{number} is {why}: there is nothing to queue."),
+    ))
 }
 
 /// A PR just queued: what the queue says will become of it, once it has the PR.
@@ -3073,6 +3092,41 @@ mod tests {
         assert_eq!(json["number"], 1);
         assert_eq!(json["title"], "");
         assert!(json.get("pull").is_none());
+    }
+
+    #[test]
+    fn a_stack_is_listed_by_its_top_pr_with_its_id_apart() {
+        let stack = Entry {
+            layers: vec![7, 8],
+            ..entry(10, false, EntryState::Waiting)
+        };
+        let json = serde_json::to_value(EntryView::new(stack, None, None)).unwrap();
+        assert_eq!(
+            (&json["number"], &json["stack_id"]),
+            (&8.into(), &10.into())
+        );
+        let pr = serde_json::to_value(EntryView::new(
+            entry(5, false, EntryState::Waiting),
+            None,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            (&pr["number"], &pr["stack_id"]),
+            (&5.into(), &serde_json::Value::Null)
+        );
+    }
+
+    #[test]
+    fn only_an_open_pr_queues() {
+        assert!(open(7, "OPEN").is_ok());
+        for (state, why) in [("MERGED", "already merged"), ("CLOSED", "closed")] {
+            let Err(ApiError::Status(code, message)) = open(7, state) else {
+                panic!("{state} queued");
+            };
+            assert_eq!(code, StatusCode::CONFLICT);
+            assert!(message.contains(why), "{message}");
+        }
     }
 
     #[test]

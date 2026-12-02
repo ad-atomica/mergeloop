@@ -1577,8 +1577,7 @@ async fn sync_lane(
             }
             LaneChange::Dequeued { number, .. } => {
                 ctx.job_errors.clear(key, number);
-                let left =
-                    exit_once(ctx, key, &prs_of(number), "dequeued", "left the queue").await?;
+                let left = exit_left(ctx, gh, key, &prs_of(number)).await?;
                 let left: Vec<PrNumber> = left
                     .into_iter()
                     .filter(|n| !queued.contains(n) && !dropped.contains(n))
@@ -1631,7 +1630,7 @@ async fn sync_lane(
         let left: Vec<PrNumber> = old.iter().filter(|n| !now.contains(n)).copied().collect();
         let joined: Vec<PrNumber> = now.iter().filter(|n| !old.contains(n)).copied().collect();
         if !left.is_empty() {
-            let left = exit_once(ctx, key, &left, "dequeued", "left the queue").await?;
+            let left = exit_left(ctx, gh, key, &left).await?;
             let left: Vec<PrNumber> = left
                 .into_iter()
                 .filter(|n| !queued.contains(n) && !dropped.contains(n))
@@ -2100,6 +2099,43 @@ async fn exit_once(
     Ok(fresh)
 }
 
+/// `exit_once` for PRs that left the queue without MergeLoop merging them: one merged on GitHub
+/// meanwhile left `merged-outside`, as its comment says, and the rest were dequeued. Only
+/// MergeLoop's own merges count as `merged` in its stats.
+async fn exit_left(
+    ctx: &Ctx,
+    gh: &dyn GitHub,
+    key: &LaneKey,
+    prs: &[PrNumber],
+) -> Result<Vec<PrNumber>> {
+    let mut fresh = Vec::new();
+    for &n in prs {
+        if ctx.store.has_left(key, n).await? {
+            tracing::info!(repo = %key.repo, pr = n, outcome = "dequeued", "already left the queue");
+            continue;
+        }
+        // A read that fails is tried again next tick: it must not record a merged PR as dequeued.
+        let pr = gh.pull_request(&key.repo, n).await?;
+        match pr.state.as_str() {
+            "MERGED" => {
+                let sha = gh.merged_as(&key.repo, n, &pr.head_ref_oid).await?;
+                exit(
+                    ctx,
+                    key,
+                    n,
+                    "merged-outside",
+                    sha.as_deref().unwrap_or_default(),
+                    None,
+                )
+                .await?;
+            }
+            _ => exit(ctx, key, n, "dequeued", "left the queue", None).await?,
+        }
+        fresh.push(n);
+    }
+    Ok(fresh)
+}
+
 /// What the comment of PR `number`, which left the queue, says now that it did: why, as GitHub
 /// shows it. `None` for a PR still open with `label` on, as one queued again.
 async fn left_comment(
@@ -2251,7 +2287,7 @@ async fn finish(
         }
         Outcome::Left => {
             lane.remove(unit.number);
-            let left = exit_once(ctx, key, &prs, "dequeued", "left the queue").await?;
+            let left = exit_left(ctx, gh, key, &prs).await?;
             comment_left(gh, repo, &settings.label, &left).await;
         }
         Outcome::Restarted(why) => {

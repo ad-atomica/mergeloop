@@ -257,6 +257,7 @@ fn need(status: &PullStateView, exit: Option<&ExitRecord>) -> Need {
     let Some(queue) = &status.queue else {
         return match exit {
             Some(e) if e.outcome == "merged" => of(NeedKind::Merged, e.detail.clone()),
+            Some(e) if e.outcome == "merged-outside" => of(NeedKind::Merged, String::new()),
             Some(e) if e.outcome == "ejected" => of(NeedKind::Ejected, e.detail.clone()),
             Some(e) => of(NeedKind::Removed, e.outcome.clone()),
             None => of(NeedKind::Queue, "it is not queued".into()),
@@ -369,6 +370,9 @@ fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
         NeedKind::Removed => format!(
             "#{number} was taken out of the queue ({detail}), not by a failure. Don't queue it again unless the user asks you to: if they do, run `mergeloop call queue_pull {args}`. Tell the user, then run `{then}` in the background: it returns once someone queues it again."
         ),
+        NeedKind::Merged if detail.is_empty() => {
+            format!("#{number} merged outside MergeLoop. Nothing is left to do.")
+        }
         NeedKind::Merged => format!("#{number} merged, as {detail}. Nothing is left to do."),
         NeedKind::Off => format!(
             "MergeLoop does not queue {repo}: {detail}. Nothing here is yours to do unless the user asks: tell them."
@@ -679,6 +683,21 @@ mod tests {
             Some(&again.id),
         );
         assert_eq!((queued.needs, queued.id), (NeedKind::Queue, again.id));
+    }
+
+    #[test]
+    fn a_pr_merged_outside_the_queue_briefs_merged() {
+        let outside = ExitRecord {
+            detail: "abc".into(),
+            ..exit(8, "merged-outside")
+        };
+        let merged = view(status(None), Some(&outside), None, None);
+        assert_eq!((merged.needs, merged.exit_code), (NeedKind::Merged, 10));
+        assert!(
+            merged.brief.contains("merged outside MergeLoop"),
+            "{}",
+            merged.brief
+        );
     }
 
     #[test]

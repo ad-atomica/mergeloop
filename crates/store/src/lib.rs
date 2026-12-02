@@ -889,7 +889,7 @@ impl Store for PgStore {
             "SELECT repo,
                 count(*) FILTER (WHERE outcome = 'merged') AS merged,
                 count(*) FILTER (WHERE outcome = 'ejected') AS ejected,
-                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled')) AS removed,
+                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled', 'merged-outside')) AS removed,
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
                     FILTER (WHERE outcome = 'merged') AS p50,
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
@@ -936,7 +936,7 @@ impl Store for PgStore {
                 (array_agg(summary->'author' ORDER BY id DESC))[1] AS author,
                 count(*) FILTER (WHERE outcome = 'merged') AS merged,
                 count(*) FILTER (WHERE outcome = 'ejected') AS ejected,
-                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled')) AS removed,
+                count(*) FILTER (WHERE outcome IN ('dequeued', 'cancelled', 'merged-outside')) AS removed,
                 percentile_cont(0.5) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
                     FILTER (WHERE outcome = 'merged') AS p50,
                 percentile_cont(0.95) WITHIN GROUP (ORDER BY extract(epoch FROM at - enqueued_at)::FLOAT8)
