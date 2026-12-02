@@ -606,7 +606,18 @@ async fn run_repo(ctx: Arc<Ctx>, gh: Installation, repo: RepoName) {
                 }
             },
         }
-        ctx.wakers.wait(gh.id, &repo, ctx.config.poll).await;
+        // A tick soon after a change read GitHub where it may still show what was before, and
+        // kept nothing of it: it runs again once the change has settled, not a poll later.
+        let mut wait = ctx.config.poll;
+        if webhooks {
+            match cached.reader.settles_in(&repo).await {
+                Ok(left) => wait = left.map_or(wait, |left| wait.min(left)),
+                Err(e) => {
+                    tracing::error!(installation = gh.id, %repo, error = %format!("{e:#}"), "could not read when the repo settles");
+                }
+            }
+        }
+        ctx.wakers.wait(gh.id, &repo, wait).await;
         tokio::time::sleep_until(started + TICK_GAP).await;
     }
 }

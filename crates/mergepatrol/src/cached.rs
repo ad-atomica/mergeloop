@@ -52,6 +52,18 @@ fn settled(changed: Option<Duration>, settle: Duration) -> bool {
     changed.is_none_or(|c| c >= settle)
 }
 
+/// How long until every change to the repo's reads is old enough for a read to show it. `None`
+/// when they all are: a read that was not kept for showing what was before has nothing to
+/// repeat.
+fn settles_in(reads: &RepoReads) -> Option<Duration> {
+    let latest = reads
+        .changed
+        .into_iter()
+        .chain(reads.prs.iter().filter_map(|pr| pr.changed))
+        .min()?;
+    SETTLE.checked_sub(latest).filter(|left| !left.is_zero())
+}
+
 /// Reads one installation's repos through the store.
 pub struct Reader<'a> {
     pub installation: u64,
@@ -60,6 +72,13 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    /// How long until what a tick read of the repo may be read again for what it showed before:
+    /// the tick that ran sooner after a change, as a webhook's, read GitHub without keeping it.
+    pub async fn settles_in(&self, repo: &RepoName) -> Result<Option<Duration>> {
+        let reads = self.store.github_reads(self.installation, repo).await?;
+        Ok(settles_in(&reads))
+    }
+
     pub async fn config_file(&self, repo: &RepoName) -> Result<ConfigText> {
         let reads = self.store.github_reads(self.installation, repo).await?;
         if let Some(read) = reads.config
@@ -489,6 +508,29 @@ mod tests {
     use sqlx::PgPool;
 
     use super::*;
+
+    #[test]
+    fn reads_settle_once_the_latest_change_is_old_enough() {
+        use mergepatrol_store::PrRead;
+        let secs = Duration::from_secs;
+        let pr = |changed| PrRead {
+            number: 1,
+            changes: 1,
+            changed,
+            read: 0,
+            node: None,
+        };
+        let mut reads = RepoReads::default();
+        assert_eq!(settles_in(&reads), None);
+        reads.changed = Some(secs(3));
+        assert_eq!(settles_in(&reads), Some(SETTLE - secs(3)));
+        // A PR that changed since is what the wait is for.
+        reads.prs = vec![pr(Some(secs(1))), pr(None)];
+        assert_eq!(settles_in(&reads), Some(SETTLE - secs(1)));
+        reads.changed = Some(SETTLE);
+        reads.prs = vec![pr(Some(SETTLE))];
+        assert_eq!(settles_in(&reads), None);
+    }
 
     fn repo() -> RepoName {
         RepoName::parse("o/r").unwrap()
