@@ -574,6 +574,7 @@ async fn run_repo(ctx: Arc<Ctx>, gh: Installation, repo: RepoName) {
             installation: gh.id,
             reads: &gh,
             store: ctx.store.as_ref(),
+            unkept: Default::default(),
         },
     };
     loop {
@@ -608,15 +609,10 @@ async fn run_repo(ctx: Arc<Ctx>, gh: Installation, repo: RepoName) {
         }
         // A tick soon after a change read GitHub where it may still show what was before, and
         // kept nothing of it: it runs again once the change has settled, not a poll later.
-        let mut wait = ctx.config.poll;
-        if webhooks {
-            match cached.reader.settles_in(&repo).await {
-                Ok(left) => wait = left.map_or(wait, |left| wait.min(left)),
-                Err(e) => {
-                    tracing::error!(installation = gh.id, %repo, error = %format!("{e:#}"), "could not read when the repo settles");
-                }
-            }
-        }
+        let wait = match cached.reader.unkept.settles_in() {
+            Some(left) => ctx.config.poll.min(left),
+            None => ctx.config.poll,
+        };
         ctx.wakers.wait(gh.id, &repo, wait).await;
         tokio::time::sleep_until(started + TICK_GAP).await;
     }
