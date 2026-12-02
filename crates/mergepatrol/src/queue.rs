@@ -2100,7 +2100,8 @@ async fn exit_once(
 }
 
 /// `exit_once` for PRs that left the queue without MergeLoop merging them: one merged on GitHub
-/// meanwhile left merged, as its comment says, and the rest were dequeued.
+/// meanwhile left `merged-outside`, as its comment says, and the rest were dequeued. Only
+/// MergeLoop's own merges count as `merged` in its stats.
 async fn exit_left(
     ctx: &Ctx,
     gh: &dyn GitHub,
@@ -2113,15 +2114,16 @@ async fn exit_left(
             tracing::info!(repo = %key.repo, pr = n, outcome = "dequeued", "already left the queue");
             continue;
         }
-        // A PR GitHub cannot show, as one of a deleted branch, left without merging.
-        match gh.pull_request(&key.repo, n).await {
-            Ok(pr) if pr.state == "MERGED" => {
+        // A read that fails is tried again next tick: it must not record a merged PR as dequeued.
+        let pr = gh.pull_request(&key.repo, n).await?;
+        match pr.state.as_str() {
+            "MERGED" => {
                 let sha = gh.merged_as(&key.repo, n, &pr.head_ref_oid).await?;
                 exit(
                     ctx,
                     key,
                     n,
-                    "merged",
+                    "merged-outside",
                     sha.as_deref().unwrap_or_default(),
                     None,
                 )
@@ -2285,7 +2287,7 @@ async fn finish(
         }
         Outcome::Left => {
             lane.remove(unit.number);
-            let left = exit_once(ctx, key, &prs, "dequeued", "left the queue").await?;
+            let left = exit_left(ctx, gh, key, &prs).await?;
             comment_left(gh, repo, &settings.label, &left).await;
         }
         Outcome::Restarted(why) => {

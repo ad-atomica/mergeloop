@@ -257,6 +257,7 @@ fn need(status: &PullStateView, exit: Option<&ExitRecord>) -> Need {
     let Some(queue) = &status.queue else {
         return match exit {
             Some(e) if e.outcome == "merged" => of(NeedKind::Merged, e.detail.clone()),
+            Some(e) if e.outcome == "merged-outside" => of(NeedKind::Merged, String::new()),
             Some(e) if e.outcome == "ejected" => of(NeedKind::Ejected, e.detail.clone()),
             Some(e) => of(NeedKind::Removed, e.outcome.clone()),
             None => of(NeedKind::Queue, "it is not queued".into()),
@@ -687,8 +688,8 @@ mod tests {
     #[test]
     fn a_pr_merged_outside_the_queue_briefs_merged() {
         let outside = ExitRecord {
-            detail: String::new(),
-            ..exit(8, "merged")
+            detail: "abc".into(),
+            ..exit(8, "merged-outside")
         };
         let merged = view(status(None), Some(&outside), None, None);
         assert_eq!((merged.needs, merged.exit_code), (NeedKind::Merged, 10));

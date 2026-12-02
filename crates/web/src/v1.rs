@@ -424,10 +424,12 @@ pub(crate) async fn statuses(
                 number: number as u32,
                 url: permalink(app, repo, number),
                 mergeloop: mergeloop.clone(),
-                merged: exit.filter(|e| e.outcome == "merged").map(|e| MergedView {
-                    at: e.at.clone(),
-                    sha: e.detail.clone(),
-                }),
+                merged: exit
+                    .filter(|e| matches!(e.outcome.as_str(), "merged" | "merged-outside"))
+                    .map(|e| MergedView {
+                        at: e.at.clone(),
+                        sha: e.detail.clone(),
+                    }),
                 ejected: exit.filter(|e| e.outcome == "ejected").map(ejected),
                 queue,
             }
