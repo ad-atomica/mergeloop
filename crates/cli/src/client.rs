@@ -165,7 +165,7 @@ impl Client {
             match self.call(tool, &args).await {
                 Ok(answer) => return Ok(answer),
                 Err(Retry::No(e)) => return Err(e),
-                Err(Retry::Refused) if !resolved && self.resolve_again()? => resolved = true,
+                Err(Retry::Refused) if !resolved && self.resolve_again() => resolved = true,
                 Err(Retry::Refused) => return Err(self.refused(tool)),
                 Err(Retry::Yes(e)) if failed + 1 >= RETRIES => return Err(e),
                 Err(Retry::Yes(e)) => {
@@ -208,11 +208,19 @@ impl Client {
 
     /// Reads the credential's sources again, and keeps what they give when it is not the one
     /// the server just refused. Whether there is another to try.
-    fn resolve_again(&self) -> Result<bool> {
+    /// A source that no longer gives a credential, as `gh` signed out, leaves the refusal to
+    /// stand: the user signs in again either way.
+    fn resolve_again(&self) -> bool {
         let Some(resolve) = &self.resolve else {
-            return Ok(false);
+            return false;
         };
-        let fresh = (resolve.0)()?;
+        let fresh = match (resolve.0)() {
+            Ok(fresh) => fresh,
+            Err(e) => {
+                eprintln!("mergeloop: could not read a credential again: {e:#}");
+                return false;
+            }
+        };
         let same = match (&*self.credential(), &fresh) {
             (Credential::Session(a), Credential::Session(b))
             | (Credential::GitHub(a), Credential::GitHub(b)) => a.expose() == b.expose(),
@@ -221,7 +229,7 @@ impl Client {
         if !same {
             *self.credential.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(fresh);
         }
-        Ok(!same)
+        !same
     }
 
     /// What a 401 means: the credential is no good, and only the user can make a new one.
