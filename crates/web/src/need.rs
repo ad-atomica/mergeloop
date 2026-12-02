@@ -343,7 +343,8 @@ fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
         Some(layer) if layer != number => format!(" on #{layer}, a layer of its stack,"),
         _ => String::new(),
     };
-    let detail = &need.detail;
+    // A detail is a sentence of its own, which these briefs end themselves.
+    let detail = need.detail.trim_end_matches('.');
     let args = args(repo, pr);
     match need.kind {
         NeedKind::Queue => format!(
@@ -657,6 +658,18 @@ mod tests {
         );
         assert_eq!(current.needs, NeedKind::Human);
         assert_ne!(current.id, first.id);
+    }
+
+    #[test]
+    fn an_ejection_whose_reason_ends_in_a_period_does_not_double_it() {
+        let mut ended = exit(4, "ejected");
+        ended.detail = "the rebase failed: claude: Credit balance is too low.".into();
+        let ejected = view(status(None), Some(&ended), None, None);
+        assert!(
+            ejected.brief.contains("is too low. Fix the cause"),
+            "{}",
+            ejected.brief
+        );
     }
 
     #[test]
