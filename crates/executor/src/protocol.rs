@@ -176,6 +176,10 @@ pub enum JobOutcome {
     Failed {
         reason: String,
     },
+    /// The agent outlasted its time. Not the PR's failure: the job is run again.
+    TimedOut {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

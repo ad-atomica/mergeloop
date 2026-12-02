@@ -45,6 +45,27 @@ impl TimedOut {
     }
 }
 
+/// The agent a job ran outlasted its own time limit. As for [`TimedOut`], that says nothing of the
+/// PR. The job's machine stays up, so this is told apart from the job running out of time, which
+/// merging the base in instead may beat.
+#[derive(Debug)]
+pub struct AgentTimedOut(pub String);
+
+impl std::fmt::Display for AgentTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentTimedOut {}
+
+impl AgentTimedOut {
+    /// Whether `e`, or what it wraps, is an agent that timed out.
+    pub fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<AgentTimedOut>())
+    }
+}
+
 /// Runs `<program> <args> job --out <dir>` on this machine. No isolation.
 pub struct LocalExecutor {
     pub program: PathBuf,

@@ -1032,6 +1032,24 @@ impl Installation {
         Ok(())
     }
 
+    /// Moves `branch` forward to `sha`, a commit it leads to: a push, so a PR it heads runs its
+    /// workflows again.
+    pub async fn fast_forward_branch(
+        &self,
+        repo: &RepoName,
+        branch: &str,
+        sha: &str,
+    ) -> Result<()> {
+        let _: Value = self
+            .rest(
+                Method::PATCH,
+                &format!("/repos/{repo}/git/refs/heads/{branch}"),
+                Some(json!({ "sha": sha, "force": false })),
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Deletes `branch`, if it is there. GitHub closes the PRs it heads.
     pub async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()> {
         let res = self
