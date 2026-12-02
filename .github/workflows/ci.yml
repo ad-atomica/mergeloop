@@ -63,12 +63,15 @@ jobs:
   # It carries only when ALL of these hold, else `check` runs as normal:
   #   - `check` concluded `success` on the previous head (a carried one counts: the chain ends at a
   #     real run),
-  #   - both heads have the same merge base with the trunk (a rebase onto a moved trunk changes the
-  #     tested tree, and a disjoint file list does not prove it still builds), and
-  #   - the PR's own change, against that base, is byte for byte the same on both heads.
+  #   - the PR's own change, against its merge base, is byte for byte the same on both heads,
+  #   - the trunk's changes between the two merge bases touch none of the files the PR changes, and
+  #   - `lint` passed on the new head. It is the whole-workspace build check (ui check and build,
+  #     rustfmt, clippy over every target), so a trunk change to an API the PR calls from a file the
+  #     PR does not touch fails it, and this job is then skipped.
   # Every git or API step must succeed; `carried` is set only after `check` is posted.
   carry:
     name: Carry the check verdict
+    needs: lint
     if: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft != true && contains(github.event.pull_request.labels.*.name, 'mergepatrol') && !(startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository) && github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -114,7 +117,6 @@ jobs:
             || no "the previous head or the base could not be fetched"
           old_base=$(git merge-base "$BEFORE" "origin/$BASE_REF") || no "no merge base for the previous head"
           new_base=$(git merge-base "$AFTER" "origin/$BASE_REF") || no "no merge base for the new head"
-          [ "$old_base" = "$new_base" ] || no "the trunk moved since the tested head"
 
           # The PR's own change as paths, modes and blob ids: equal ids mean equal content.
           change() { git diff --raw --no-renames --no-abbrev "$1" "$2"; }
@@ -124,7 +126,17 @@ jobs:
           [ -s "$tmp/new.change" ] || no "the PR changes nothing"
           cmp -s "$tmp/old.change" "$tmp/new.change" || no "the PR's own change differs from the tested one"
 
-          summary="Carried from $BEFORE: the PR's change is identical and the trunk has not moved."
+          # The trunk's changes since the tested base against the files the PR changes (no renames,
+          # so both sides of a move are listed). Any overlap means the tested tree differs.
+          git diff --name-only --no-renames -z "$old_base" "$new_base" | sort -z > "$tmp/trunk.files" \
+            || no "the trunk's changes could not be read"
+          git diff --name-only --no-renames -z "$new_base" "$AFTER" | sort -z > "$tmp/pr.files" \
+            || no "the PR's files could not be read"
+          overlap=$(comm -z -12 "$tmp/trunk.files" "$tmp/pr.files" | tr '\0' '\n') \
+            || no "the file lists could not be compared"
+          [ -z "$overlap" ] || no "the trunk changed files the PR changes: $(printf '%s' "$overlap" | head -n 5 | tr '\n' ' ')"
+
+          summary="Carried from $BEFORE: the PR's change is identical, the trunk changed none of its files, and lint passed."
           gh api -X POST "repos/$REPO/check-runs" \
             -f name=check -f head_sha="$AFTER" -f status=completed -f conclusion=success \
             -f "output[title]=Carried forward" -f "output[summary]=$summary" > /dev/null \
