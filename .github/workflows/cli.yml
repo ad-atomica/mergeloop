@@ -25,7 +25,7 @@ concurrency:
 jobs:
   build:
     # A draft runs nothing; a PR builds once it is queued (`label` in .mergepatrol/mergepatrol.yml).
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft != true && contains(github.event.pull_request.labels.*.name, 'mergepatrol') && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') }}
+    if: ${{ github.event_name != 'pull_request' || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository) || github.event.pull_request.draft != true && contains(github.event.pull_request.labels.*.name, 'mergepatrol') && (github.event.action != 'labeled' || github.event.label.name == 'mergepatrol') }}
     strategy:
       matrix:
         include:
@@ -47,8 +47,7 @@ jobs:
       - run: cargo build --release --locked -p mergeloop-cli --target ${{ matrix.target }}
       - run: tar -czf ${{ matrix.asset }}.tar.gz -C target/${{ matrix.target }}/release mergeloop
       # The build that runs where it was built says it runs.
-      - if: ${{ !contains(matrix.target, 'x86_64-apple') }}
-        run: target/${{ matrix.target }}/release/mergeloop --version
+      - run: target/${{ matrix.target }}/release/mergeloop --version
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}

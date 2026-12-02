@@ -114,9 +114,8 @@ jobs:
           old_base=$(git merge-base "$BEFORE" "origin/$BASE_REF") || no "no merge base for the previous head"
           new_base=$(git merge-base "$AFTER" "origin/$BASE_REF") || no "no merge base for the new head"
 
-          # The PR's own change as added and removed lines with their paths, whitespace included,
-          # and none of the context around them.
-          change() { git diff --no-color --no-renames --unified=0 "$1" "$2" | grep -vE '^(index |@@ )'; }
+          # The PR's own change as paths, modes and blob ids: equal ids mean equal content.
+          change() { git diff --raw --no-renames --no-abbrev "$1" "$2"; }
           tmp=$(mktemp -d)
           change "$old_base" "$BEFORE" > "$tmp/old.change" || no "the previous change could not be read"
           change "$new_base" "$AFTER" > "$tmp/new.change" || no "the new change could not be read"
@@ -163,9 +162,14 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
+          pnpm check
           pnpm build
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The daemon's confinement tests run under bubblewrap, and fail rather than skip without it.
       # Where Ubuntu 24.04's AppArmor refuses unprivileged user namespaces, which bubblewrap
       # needs, the sysctl lifts that. A runner without AppArmor has no such key.
