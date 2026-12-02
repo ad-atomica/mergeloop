@@ -1394,6 +1394,13 @@ mod tests {
         assert_eq!(r.findings[0].confidence, 100, "a percent is at most 100");
         assert_eq!(r.findings[0].kind, mergepatrol_core::Kind::Security);
         assert_eq!(r.findings[0].line, Some(3));
+        let no_kind = text.replace("\"kind\": \"security\", ", "");
+        let r = parse_review(&Outcome::Resolved, &no_kind).unwrap();
+        assert_eq!(
+            r.findings[0].kind,
+            mergepatrol_core::Kind::Other,
+            "no kind reads as other"
+        );
         let why = parse_review(&Outcome::Resolved, "I could not review it.").unwrap_err();
         assert_eq!(why.to_string(), "the agent's review is not JSON");
         let why = parse_review(&Outcome::Resolved, "{\"summary\": 1}").unwrap_err();
