@@ -65,6 +65,8 @@ pub trait GitHub: Send + Sync {
     ) -> Result<Option<String>>;
     async fn create_branch(&self, repo: &RepoName, branch: &str, sha: &str) -> Result<()>;
     async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()>;
+    /// Moves `branch` forward to `sha`, which it leads to.
+    async fn fast_forward_branch(&self, repo: &RepoName, branch: &str, sha: &str) -> Result<()>;
     async fn merge_into_branch(
         &self,
         repo: &RepoName,
@@ -206,6 +208,9 @@ impl GitHub for Installation {
     }
     async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()> {
         Installation::delete_branch(self, repo, branch).await
+    }
+    async fn fast_forward_branch(&self, repo: &RepoName, branch: &str, sha: &str) -> Result<()> {
+        Installation::fast_forward_branch(self, repo, branch, sha).await
     }
     async fn merge_into_branch(
         &self,

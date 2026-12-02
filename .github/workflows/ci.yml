@@ -1,21 +1,158 @@
 # Checks every PR and every push to main: the dashboard, then the Rust workspace, which embeds it.
+#
+# Cost tiers:
+#   draft PR       nothing runs.
+#   ready PR       `lint`: ui check, rustfmt and clippy.
+#   queued PR      the PR carries MergeLoop's `mergepatrol` label (`.mergepatrol/mergepatrol.yml`), so
+#                  `labeled` starts `check`, the test suite, and every later push re-runs it unless
+#                  `carry` reuses the previous verdict.
+#   batch PR       MergeLoop tests a batch on a draft `mergeloop/batch-*` PR of this repository and
+#                  waits for the required check there, so a batch runs everything and never carries.
+#   fork PR        `lint` only, with no secrets; a maintainer queues it to run `check`.
+#   push to main   everything: runners are free here, and it catches a broken main.
+#
+# `check` is required, and GitHub and MergeLoop both count a skipped check as a pass. So its name is
+# an expression: a job skipped by `if` keeps the raw expression text as its check name, which matches
+# no required context, so `check` stays pending until a run really executes it.
 name: ci
 
 on:
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A push to main has its own group, so a later commit never cancels an earlier one. Another label's
+# event gets its own group: it must not cancel a queued run in progress.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}
   cancel-in-progress: true
 
 jobs:
+  lint:
+    if: ${{ (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && github.event.action != 'labeled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: ui
+        working-directory: ui
+        run: |
+          corepack enable
+          pnpm install --frozen-lockfile
+          pnpm check
+          pnpm build
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  # A verdict belongs to one head, and a required check to one head's sha, so a push that changes
+  # nothing the suite reads would run it again for the same answer. A queued PR's head moves without
+  # the author's code changing when MergeLoop rebases it. This job decides whether the previous head's
+  # `check` still holds and, when it does, posts it under the required name; `check` then skips.
+  # It carries only when ALL of these hold, else `check` runs as normal:
+  #   - `check` concluded `success` on the previous head (a carried one counts: the chain ends at a
+  #     real run),
+  #   - the PR's own change, against its merge base, is byte for byte the same on both heads,
+  #   - the trunk's changes between the two merge bases touch none of the files the PR changes, and
+  #   - `lint` passed on the new head. It is the whole-workspace build check (ui check and build,
+  #     rustfmt, clippy over every target), so a trunk change to an API the PR calls from a file the
+  #     PR does not touch fails it, and this job is then skipped.
+  # The rule is deliberately looser than an unmoved trunk: disjoint files can still interact at
+  # runtime in ways `lint` cannot see, so a carried verdict can pass a tree whose tests fail. The
+  # residual risk is accepted for the saved runs; a batch PR never carries, but a PR the queue merges
+  # alone relies on this verdict.
+  # Every git or API step must succeed; `carried` is set only after `check` is posted.
+  carry:
+    name: Carry the check verdict
+    needs: lint
+    if: ${{ github.event_name == 'pull_request' && github.event.action == 'synchronize' && github.event.pull_request.draft != true && contains(github.event.pull_request.labels.*.name, 'mergepatrol') && !(startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository) && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+    outputs:
+      carried: ${{ steps.carry.outputs.carried }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          filter: blob:none
+      - name: Carry the previous verdict
+        id: carry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -uo pipefail
+          no() {
+            echo "carried=false" >> "$GITHUB_OUTPUT"
+            echo "Not carrying: $1" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          }
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0=http.https://github.com/.extraheader
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
+
+          runs=$(gh api --paginate "repos/$REPO/commits/$BEFORE/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.app.slug == "github-actions") | [.id, .name, .conclusion] | @tsv') \
+            || no "the previous head's checks could not be read"
+          verdict=$(printf '%s\n' "$runs" | awk -F'\t' '$2 == "check" && $1 > m { m = $1; c = $3 } END { print c }')
+          [ "$verdict" = "success" ] || no "check was '${verdict:-absent}' on the previous head"
+
+          git fetch --no-tags origin "+refs/heads/$BASE_REF:refs/remotes/origin/$BASE_REF" "$BEFORE" \
+            || no "the previous head or the base could not be fetched"
+          old_base=$(git merge-base "$BEFORE" "origin/$BASE_REF") || no "no merge base for the previous head"
+          new_base=$(git merge-base "$AFTER" "origin/$BASE_REF") || no "no merge base for the new head"
+
+          # The PR's own change as paths, modes and blob ids: equal ids mean equal content.
+          change() { git diff --raw --no-renames --no-abbrev "$1" "$2"; }
+          tmp=$(mktemp -d)
+          change "$old_base" "$BEFORE" > "$tmp/old.change" || no "the previous change could not be read"
+          change "$new_base" "$AFTER" > "$tmp/new.change" || no "the new change could not be read"
+          [ -s "$tmp/new.change" ] || no "the PR changes nothing"
+          cmp -s "$tmp/old.change" "$tmp/new.change" || no "the PR's own change differs from the tested one"
+
+          # The trunk's changes since the tested base against the files the PR changes (no renames,
+          # so both sides of a move are listed). Any overlap means the tested tree differs.
+          git diff --name-only --no-renames -z "$old_base" "$new_base" | sort -z > "$tmp/trunk.files" \
+            || no "the trunk's changes could not be read"
+          git diff --name-only --no-renames -z "$new_base" "$AFTER" | sort -z > "$tmp/pr.files" \
+            || no "the PR's files could not be read"
+          overlap=$(comm -z -12 "$tmp/trunk.files" "$tmp/pr.files" | tr '\0' '\n') \
+            || no "the file lists could not be compared"
+          [ -z "$overlap" ] || no "the trunk changed files the PR changes: $(printf '%s' "$overlap" | head -n 5 | tr '\n' ' ')"
+
+          summary="Carried from $BEFORE: the PR's change is identical, the trunk changed none of its files, and lint passed."
+          gh api -X POST "repos/$REPO/check-runs" \
+            -f name=check -f head_sha="$AFTER" -f status=completed -f conclusion=success \
+            -f "output[title]=Carried forward" -f "output[summary]=$summary" > /dev/null \
+            || no "could not post check"
+          echo "carried=true" >> "$GITHUB_OUTPUT"
+          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+
   check:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    name: ${{ github.event_name && 'check' }}
+    if: ${{ !cancelled() && (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) && (github.event_name != 'pull_request' || contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) || github.event.action == 'labeled' && github.event.label.name == 'mergepatrol') && needs.carry.outputs.carried != 'true' }}
+    needs: carry
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       # The dev Postgres from compose.dev.yml, at the DATABASE_URL in .cargo/config.toml.

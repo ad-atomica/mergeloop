@@ -44,6 +44,8 @@ type Action = Box<dyn FnOnce(&mut State) + Send>;
 
 #[derive(Default)]
 struct State {
+    /// Runs once, as the next merge lands.
+    on_merge: Option<Action>,
     /// `.mergepatrol/mergepatrol.yml` on the trunk.
     config: Option<String>,
     private: bool,
@@ -101,6 +103,13 @@ struct State {
     /// The titles of the draft PRs opened, and the branches deleted.
     drafts: Vec<String>,
     deleted: Vec<String>,
+    /// Each draft PR's labels, by its number.
+    draft_labels: HashMap<PrNumber, Vec<String>>,
+    /// The branch each draft PR heads, in the order they opened.
+    draft_heads: Vec<String>,
+    /// Each workflow run a draft PR started, as it opened or as its branch moved: the commit,
+    /// and the labels its event carried.
+    draft_runs: Vec<(String, Vec<String>)>,
     /// The labels the repo has.
     repo_labels: Vec<String>,
     /// Each stack's PRs, bottom to top.
@@ -390,6 +399,9 @@ impl Fake {
             }
         }
         s.merges += 1;
+        if let Some(action) = s.on_merge.take() {
+            action(&mut s);
+        }
         let base = s.prs[&layers[0]].merges_into().to_owned();
         let mut tree = s.tree(&s.trunk_of(&base));
         for n in &layers {
@@ -660,6 +672,17 @@ impl GitHub for Fake {
         Ok(())
     }
 
+    async fn fast_forward_branch(&self, _: &RepoName, branch: &str, sha: &str) -> Result<()> {
+        let mut s = self.state.lock().unwrap();
+        assert!(s.branches.contains_key(branch), "{branch} is missing");
+        s.branches.insert(branch.into(), sha.into());
+        if let Some(i) = s.draft_heads.iter().rposition(|h| h == branch) {
+            let labels = s.draft_labels.get(&(1001 + i as PrNumber)).cloned();
+            s.draft_runs.push((sha.into(), labels.unwrap_or_default()));
+        }
+        Ok(())
+    }
+
     async fn merge_into_branch(
         &self,
         _: &RepoName,
@@ -698,6 +721,9 @@ impl GitHub for Fake {
         let mut s = self.state.lock().unwrap();
         assert!(s.branches.contains_key(head) && (base == "main" || s.branches.contains_key(base)));
         s.drafts.push(title.into());
+        s.draft_heads.push(head.into());
+        let run = (s.branches[head].clone(), Vec::new());
+        s.draft_runs.push(run);
         Ok(1000 + s.drafts.len() as PrNumber)
     }
 
@@ -714,7 +740,10 @@ impl GitHub for Fake {
 
     async fn add_label(&self, _: &RepoName, number: PrNumber, label: &str) -> Result<()> {
         let mut s = self.state.lock().unwrap();
-        s.prs.get_mut(&number).unwrap().labels.push(label.into());
+        match s.prs.get_mut(&number) {
+            Some(pr) => pr.labels.push(label.into()),
+            None => s.draft_labels.entry(number).or_default().push(label.into()),
+        }
         Ok(())
     }
 
@@ -1985,7 +2014,10 @@ async fn a_pr_whose_checks_run_waits_off_the_lane_and_holds_up_no_other() {
     });
     run.tick().await;
     run.tick().await;
-    assert_eq!(run.lane(), [(1, "Held(PrepChecks)".into())]);
+    assert_eq!(
+        run.lane(),
+        [(1, "Held(PrepChecks { waiting: [\"ci\"] })".into())]
+    );
     assert_eq!(run.merged(), [2], "#2 passes #1, which holds no job");
     assert_eq!(run.rebase.count(), 1);
 }
@@ -2002,7 +2034,10 @@ async fn the_review_waits_for_green_checks() {
         ..ReviewSettings::default()
     });
     assert!(matches!(run.tick().await, Ran::Idle));
-    assert_eq!(run.lane(), [(1, "Held(PrepChecks)".into())]);
+    assert_eq!(
+        run.lane(),
+        [(1, "Held(PrepChecks { waiting: [\"ci\"] })".into())]
+    );
     assert!(run.store.reviews.lock().unwrap().is_empty());
 
     run.gh
@@ -2049,6 +2084,7 @@ async fn a_pr_the_lane_is_running_gets_no_job_off_it() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.activate(1);
     let key = LaneKey {
@@ -2264,6 +2300,7 @@ async fn a_recheck_cut_short_stays_in_the_lane() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.activate(1);
     lane.set_recheck(1, head.clone(), vec!["ci".into()]);
@@ -2332,7 +2369,10 @@ async fn a_stack_waits_off_the_lane_for_every_layers_checks() {
     });
     run.tick().await;
     run.tick().await;
-    assert_eq!(run.lane(), [(10, "Held(PrepChecks)".into())]);
+    assert_eq!(
+        run.lane(),
+        [(10, "Held(PrepChecks { waiting: [\"ci\"] })".into())]
+    );
     assert_eq!(run.merged(), [3], "#3 passes the stack, which holds no job");
 }
 
@@ -2427,7 +2467,7 @@ async fn a_green_stack_goes_on_from_getting_ready_and_merges_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_job_beside_the_lane_goes_by_the_refs_not_the_lagging_pr() {
     let run = Run::new(Fake::new(|s| {
-        s.add_stack(10, &[1, 2], &[2]);
+        s.add_stack(10, &[1, 2], &[1, 2]);
         s.add_pr(3);
         s.lag_reads = 5;
     }));
@@ -3546,7 +3586,10 @@ async fn a_rerun_github_refuses_goes_on_to_the_fix() {
 async fn a_failed_job_runs_again_off_the_lane_before_a_fix() {
     let run = prep_run(failing_job);
     run.tick().await;
-    assert_eq!(run.lane(), [(1, "Held(PrepChecks)".into())]);
+    assert_eq!(
+        run.lane(),
+        [(1, "Held(PrepChecks { waiting: [\"ci\"] })".into())]
+    );
     let rerun = prep::Work::Rerun {
         layer: 0,
         failed: vec!["ci".into()],
@@ -3797,6 +3840,7 @@ async fn a_recheck_holds_across_a_restart() {
         summary: Default::default(),
         layers: Vec::new(),
         pin: None,
+        labeled: Vec::new(),
     }]);
     lane.set_recheck(1, format!("{head}-c"), vec!["ci".into()]);
     let key = LaneKey {
@@ -4132,7 +4176,10 @@ async fn getting_ready_says_so_once_however_many_steps_it_takes() {
         s.checks.insert("ci".into(), CheckState::Pending);
     });
     run.tick().await;
-    assert_eq!(run.lane(), [(1, "Held(PrepChecks)".into())]);
+    assert_eq!(
+        run.lane(),
+        [(1, "Held(PrepChecks { waiting: [\"ci\"] })".into())]
+    );
     run.gh
         .with_mut(|s| s.checks.insert("ci".into(), CheckState::Failed));
     run.tick().await;
@@ -4217,6 +4264,35 @@ fn prs(numbers: &[PrNumber]) -> impl FnOnce(&mut State) {
             s.add_pr(n);
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_pr_runs_its_checks_with_the_labels_its_prs_carry() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+    }));
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(run.merged(), [1, 2]);
+    let (draft_labels, runs) = run
+        .gh
+        .with(|s| (s.draft_labels.clone(), s.draft_runs.clone()));
+    assert_eq!(
+        draft_labels[&1001],
+        ["breaking-api"],
+        "never the queue's own labels"
+    );
+    // The run at the batch's head, which the queue waits on, saw the label.
+    let head = "mergeloop/batch-1-2@t-1-2".to_string();
+    assert_eq!(
+        runs.last(),
+        Some(&(head.clone(), vec!["breaking-api".into()]))
+    );
+    assert!(runs[..runs.len() - 1].iter().all(|(sha, _)| *sha != head));
 }
 
 #[tokio::test(start_paused = true)]
@@ -4360,6 +4436,63 @@ async fn the_trunk_moving_while_a_batch_is_tested_builds_it_again() {
     assert_eq!(run.lane().len(), 2);
     run.tick().await;
     assert_eq!(run.merged(), [1, 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_leaving_a_pr_while_its_batch_is_tested_builds_it_again() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+    }));
+    // The checks of both PRs are read, then the batch's.
+    const BATCH: &str = "mergeloop/batch-1-2@t-1-2";
+    run.gh.then(|_| {});
+    run.gh.then(|_| {});
+    run.gh.then(|s| {
+        s.checks_on
+            .insert(BATCH.into(), [("ci".into(), CheckState::Pending)].into());
+        s.prs
+            .get_mut(&1)
+            .unwrap()
+            .labels
+            .retain(|l| l != "breaking-api");
+    });
+    run.gh.then(|s| {
+        s.checks_on.remove(BATCH);
+    });
+    run.tick().await;
+    assert!(run.merged().is_empty());
+    assert_eq!(run.kinds(1), ["enqueued", "batch", "batch-stopped"]);
+    run.tick().await;
+    assert_eq!(run.merged(), [1, 2]);
+    let runs = run.gh.with(|s| s.draft_runs.clone());
+    assert_eq!(runs.last(), Some(&(BATCH.to_string(), Vec::new())));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_leaving_a_pr_while_its_batch_merges_stops_the_rest() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.prs
+            .get_mut(&2)
+            .unwrap()
+            .labels
+            .push("breaking-api".into());
+        s.on_merge = Some(Box::new(|s| {
+            s.prs
+                .get_mut(&2)
+                .unwrap()
+                .labels
+                .retain(|l| l != "breaking-api");
+        }));
+    }));
+    run.tick().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.kinds(2).last().unwrap(), "batch-stopped");
 }
 
 #[tokio::test(start_paused = true)]
@@ -5669,7 +5802,7 @@ async fn a_stack_layer_gets_its_own_missing_check_clock() {
 mod status_comment_regression;
 
 #[tokio::test(start_paused = true)]
-async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() {
+async fn failed_checks_retry_only_a_different_head_ci_finished_on_with_retained_intent() {
     for (old_head, current_head, label, check, retry) in [
         (Some("old"), "new", FAILED, CheckState::Passed, true),
         (Some("same"), "same", FAILED, CheckState::Passed, false),
@@ -5679,13 +5812,15 @@ async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() 
         (Some("old"), "new", FAILED, CheckState::Pending, false),
         (Some("old"), "new", "manual-hold", CheckState::Passed, false),
     ] {
+        let optional = ("preview".to_owned(), CheckState::Pending);
         let run = Run::new(Fake::new(|s| {
             s.add_pr(1);
             let pr = s.prs.get_mut(&1).unwrap();
             pr.labels = vec![label.into()];
             pr.head_ref_oid = current_head.into();
-            s.required = vec!["ci".into()];
+            s.required = vec!["ci".into(), "heavy".into()];
             s.checks.insert("ci".into(), check);
+            s.checks.insert(optional.0.clone(), optional.1);
         }));
         if let Some(head) = old_head {
             run.store.retry_heads.lock().unwrap().insert(1, head.into());
@@ -5710,6 +5845,109 @@ async fn failed_checks_retry_only_a_different_green_head_with_retained_intent() 
             label == FAILED && !retry
         );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ejected_pr_waits_for_its_new_heads_workflows_to_finish() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_pr(1);
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.labels = vec![FAILED.into()];
+        pr.head_ref_oid = "new".into();
+        s.required = vec!["ci".into(), "heavy".into()];
+        s.checks.insert("ci".into(), CheckState::Passed);
+        s.queued_workflows.push("new".into());
+    }));
+    run.store
+        .retry_heads
+        .lock()
+        .unwrap()
+        .insert(1, "old".into());
+    read_repo(&run.ctx, &*run.gh, &repo()).await.unwrap();
+    assert!(!run.labels(1).contains(&TRIGGER.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_one_off() {
+    // Queued again by hand after an ejection: the stale `failed` goes from every layer.
+    let run = Run::new(Fake::new(|s| {
+        s.add_stack(10, &[1, 2], &[2]);
+        for n in [1, 2] {
+            s.prs.get_mut(&n).unwrap().labels.push(FAILED.into());
+        }
+    }));
+    let read = read_repo(&run.ctx, &*run.gh, &repo())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run.labels(1).contains(&TRIGGER.to_owned()));
+    assert!(!run.labels(1).contains(&FAILED.to_owned()));
+    assert!(!run.labels(2).contains(&FAILED.to_owned()));
+    assert!(read.units[0].layers.iter().all(|pr| pr.has_label(TRIGGER)));
+
+    // A lane saved before the queue kept which layers were labeled reads as no removal.
+    for (saved, leaves) in [(vec![], false), (vec![1, 2], true)] {
+        let run = Run::new(Fake::new(|s| s.add_stack(10, &[1, 2], &[2])));
+        let key = LaneKey {
+            installation_id: 1,
+            repo: repo(),
+            trunk: "main".into(),
+        };
+        let mut lane = Lane::default();
+        lane.entries.push(mergepatrol_core::Entry {
+            number: 10,
+            priority: false,
+            state: EntryState::Waiting,
+            summary: Default::default(),
+            layers: vec![1, 2],
+            heads: vec![],
+            recheck: None,
+            labeled: saved.clone(),
+        });
+        run.store.save_lane(&key, &lane).await.unwrap();
+        let read = read_repo(&run.ctx, &*run.gh, &repo())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read.units.is_empty(), leaves, "{saved:?}");
+        assert_eq!(
+            run.labels(2).contains(&TRIGGER.to_owned()),
+            !leaves,
+            "{saved:?}"
+        );
+        assert_eq!(
+            run.labels(1).contains(&TRIGGER.to_owned()),
+            !leaves,
+            "{saved:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_label_taken_off_a_running_stacks_layer_keeps_the_stack_out() {
+    let run = Run::on_the_lane(Fake::new(|s| s.add_stack(10, &[1, 2], &[1, 2])));
+    run.gh.then(|s| {
+        s.checks_on
+            .insert(s.head(1), [("ci".into(), CheckState::Pending)].into());
+        s.prs.get_mut(&1).unwrap().labels.clear();
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "cancelled");
+    run.gh.with_mut(|s| s.checks_on.clear());
+    run.tick().await;
+    assert!(run.merged().is_empty(), "nobody put the label back");
+    assert!(run.lane().is_empty());
+    assert!(!run.labels(2).contains(&TRIGGER.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_with_a_fork_layer_gets_no_label_on_it() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_stack(10, &[1, 2], &[2]);
+        s.prs.get_mut(&1).unwrap().is_cross_repository = true;
+    }));
+    read_repo(&run.ctx, &*run.gh, &repo()).await.unwrap();
+    assert!(!run.labels(1).contains(&TRIGGER.to_owned()));
 }
 
 #[tokio::test(start_paused = true)]

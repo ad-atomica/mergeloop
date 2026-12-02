@@ -458,7 +458,7 @@ async fn run_job(
     for e in &result.events {
         record(ctx, key, number, &e.kind, &e.message).await?;
     }
-    if let JobOutcome::Failed { reason } = result.outcome {
+    if let JobOutcome::Failed { reason } | JobOutcome::TimedOut { reason } = result.outcome {
         bail!("{reason}");
     }
     Ok(out)
