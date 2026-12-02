@@ -5924,6 +5924,23 @@ async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_on
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_label_taken_off_a_running_stacks_layer_keeps_the_stack_out() {
+    let run = Run::on_the_lane(Fake::new(|s| s.add_stack(10, &[1, 2], &[1, 2])));
+    run.gh.then(|s| {
+        s.checks_on
+            .insert(s.head(1), [("ci".into(), CheckState::Pending)].into());
+        s.prs.get_mut(&1).unwrap().labels.clear();
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "cancelled");
+    run.gh.with_mut(|s| s.checks_on.clear());
+    run.tick().await;
+    assert!(run.merged().is_empty(), "nobody put the label back");
+    assert!(run.lane().is_empty());
+    assert!(!run.labels(2).contains(&TRIGGER.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stack_with_a_fork_layer_gets_no_label_on_it() {
     let run = Run::new(Fake::new(|s| {
         s.add_stack(10, &[1, 2], &[2]);

@@ -2240,6 +2240,11 @@ async fn finish(
             comment_all(gh, repo, &prs, &on_hold(&reason)).await?;
         }
         Outcome::Cancelled => {
+            // A person took the label off one layer: take it off the rest, or the next read
+            // would find a labelled stack with no queue entry and queue it again.
+            for &pr in &prs {
+                gh.remove_label(repo, pr, &settings.label).await?;
+            }
             lane.remove(unit.number);
             exit_all(ctx, key, &prs, "cancelled", "the label was removed", None).await?;
             comment_left(gh, repo, &settings.label, &prs).await;
