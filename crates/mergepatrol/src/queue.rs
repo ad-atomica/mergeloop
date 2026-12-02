@@ -812,7 +812,7 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
     let lanes = ctx.store.repo_lanes(installation, repo).await?;
     ctx.unpinned.keep_labeled(installation, repo, &snap.labeled);
     let units = units(gh, repo, &snap.labeled).await?;
-    let units = label_layers(gh, repo, &labels.trigger, units, &lanes).await?;
+    let units = label_layers(gh, repo, &labels, units, &lanes).await?;
     let layers: Vec<PullRequest> = units.iter().flat_map(|u| u.layers.clone()).collect();
     for pr in &layers {
         ctx.jobs
@@ -1680,8 +1680,10 @@ impl Unit {
         refs.join(", ")
     }
 
+    /// Whether every PR of it has `label`: MergeLoop put the trigger on each layer of a stack it
+    /// queued, so a layer without it had it taken off by a person.
     fn has_label(&self, label: &str) -> bool {
-        self.layers.iter().any(|pr| pr.has_label(label))
+        self.layers.iter().all(|pr| pr.has_label(label))
     }
 
     /// The people whose PRs it has: who opened them, or the developer behind a PR the lane
@@ -1986,13 +1988,16 @@ pub(crate) async fn units(
 async fn label_layers(
     gh: &dyn GitHub,
     repo: &RepoName,
-    trigger: &str,
+    labels: &Labels,
     units: Vec<Unit>,
     lanes: &[(String, Lane)],
 ) -> Result<Vec<Unit>> {
     let mut kept = Vec::with_capacity(units.len());
+    let trigger = labels.trigger.as_str();
     for mut unit in units {
-        if !unit.stacked {
+        // A stack with a PR from a fork is ejected as it is: a label would start that PR's
+        // label-gated workflows on code nobody approved.
+        if !unit.stacked || unit.layers.iter().any(|pr| pr.is_cross_repository) {
             kept.push(unit);
             continue;
         }
@@ -2016,6 +2021,10 @@ async fn label_layers(
         for pr in unit.layers.iter_mut().filter(|pr| unlabeled(pr)) {
             gh.add_label(repo, pr.number, trigger).await?;
             pr.labels.push(trigger.to_owned());
+            if pr.has_label(&labels.failed) {
+                gh.remove_label(repo, pr.number, &labels.failed).await?;
+                pr.labels.retain(|l| *l != labels.failed);
+            }
         }
         kept.push(unit);
     }
@@ -4544,8 +4553,8 @@ mod tests {
         let mut unlabeled = bottom.clone();
         unlabeled.labels.clear();
         assert!(
-            fixable(unit(vec![unlabeled, top.clone()], true)),
-            "any layer's label queues a stack"
+            !fixable(unit(vec![unlabeled, top.clone()], true)),
+            "a person took the label off a layer"
         );
         let mut closed = bottom.clone();
         closed.state = "CLOSED".into();

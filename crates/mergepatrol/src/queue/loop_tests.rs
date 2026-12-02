@@ -2465,7 +2465,7 @@ async fn a_green_stack_goes_on_from_getting_ready_and_merges_at_once() {
 #[tokio::test(start_paused = true)]
 async fn a_job_beside_the_lane_goes_by_the_refs_not_the_lagging_pr() {
     let run = Run::new(Fake::new(|s| {
-        s.add_stack(10, &[1, 2], &[2]);
+        s.add_stack(10, &[1, 2], &[1, 2]);
         s.add_pr(3);
         s.lag_reads = 5;
     }));
@@ -5902,6 +5902,16 @@ async fn a_stack_puts_the_label_on_every_layer_and_leaves_when_a_person_takes_on
         .unwrap();
     assert!(read.units.is_empty());
     assert!(!run.labels(2).contains(&TRIGGER.to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_with_a_fork_layer_gets_no_label_on_it() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_stack(10, &[1, 2], &[2]);
+        s.prs.get_mut(&1).unwrap().is_cross_repository = true;
+    }));
+    read_repo(&run.ctx, &*run.gh, &repo()).await.unwrap();
+    assert!(!run.labels(1).contains(&TRIGGER.to_owned()));
 }
 
 #[tokio::test(start_paused = true)]
