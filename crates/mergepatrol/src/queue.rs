@@ -3202,6 +3202,22 @@ async fn run_job(
                         }
                         (CheckState::Failed, names) => Event::ChecksFailed(names),
                         (CheckState::Pending, _) if !missing.is_empty() => {
+                            // Checks that never report on a head the PR does not show are not
+                            // renamed: GitHub did not follow the push.
+                            let behind = now
+                                .layers
+                                .iter()
+                                .zip(&heads)
+                                .find(|(pr, head)| &pr.head_ref_oid != *head);
+                            if let Some((pr, published)) = behind {
+                                let (number, seen) = (pr.number, pr.head_ref_oid.clone());
+                                let reason = EjectReason::HeadNotFollowed {
+                                    number,
+                                    published: published.clone(),
+                                    seen,
+                                };
+                                return Ok(Outcome::Ejected(reason));
+                            }
                             Event::ChecksMissing(missing)
                         }
                         (CheckState::Pending, names)
