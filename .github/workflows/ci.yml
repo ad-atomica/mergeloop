@@ -27,9 +27,11 @@ permissions:
   contents: read
 
 # A push to main has its own group, so a later commit never cancels an earlier one. Another label's
-# event gets its own group: it must not cancel a queued run in progress.
+# event gets its own group: it must not cancel a queued run in progress. Nor may an event read
+# before the PR was queued, as a push seconds before its label: its run skips `check`, and GitHub
+# can start it after the label's run.
 concurrency:
-  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}
+  group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mergepatrol') && '-unqueued' || '' }}
   cancel-in-progress: true
 
 jobs:

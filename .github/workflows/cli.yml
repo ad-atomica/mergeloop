@@ -16,10 +16,11 @@ on:
 permissions:
   contents: read
 
-# Another label's event gets its own group: it must not cancel a queued run in progress. A newer
+# Another label's event gets its own group: it must not cancel a queued run in progress, nor may an
+# event read before the PR was queued, whose run builds nothing. A newer
 # push to main cancels the older one, so an older build never publishes over a newer release.
 concurrency:
-  group: cli-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}
+  group: cli-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mergepatrol') && '-unqueued' || '' }}
   cancel-in-progress: true
 
 jobs:
