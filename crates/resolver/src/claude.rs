@@ -112,6 +112,9 @@ pub(crate) struct Run {
     /// The last assistant message carried an error the provider raised: the run ended without
     /// reaching the model, for no reason of the work's. One the CLI got past does not count.
     refused: bool,
+    /// An assistant turn without an error has run: the model has worked, so a later provider
+    /// error is a run that failed after real work and still counts.
+    worked: bool,
 }
 
 /// The errors an assistant message names, as the Agent SDK types `SDKAssistantMessageError`,
@@ -136,7 +139,9 @@ impl Run {
         match event["type"].as_str() {
             Some("assistant") => {
                 self.turns += 1;
-                self.refused = Refused::deserialize(&event["error"]).is_ok();
+                let provider_error = Refused::deserialize(&event["error"]).is_ok();
+                self.worked |= event["error"].is_null();
+                self.refused = provider_error && !self.worked;
                 if self.turns > max_turns {
                     bail!("Claude went over {max_turns} turns");
                 }
@@ -326,6 +331,14 @@ mod tests {
         let invalid =
             serde_json::json!({ "type": "assistant", "error": "invalid_request", "message": {} });
         run.on(&invalid, 3).unwrap();
+        run.on(&result, 3).unwrap();
+        assert!(matches!(run.end(exited()).outcome, Outcome::Failed(_)));
+
+        // A provider error after the model has worked leaves the run counted.
+        let mut run = Run::default();
+        let answered = serde_json::json!({ "type": "assistant", "message": {} });
+        run.on(&answered, 3).unwrap();
+        run.on(&refused, 3).unwrap();
         run.on(&result, 3).unwrap();
         assert!(matches!(run.end(exited()).outcome, Outcome::Failed(_)));
 
