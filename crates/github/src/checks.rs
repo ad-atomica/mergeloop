@@ -437,17 +437,22 @@ impl CheckListing {
             .map(|w| w.workflow_id)
             .collect();
         self.workflow_runs.iter().any(|w| {
-            // A run still going whose jobs reported the check during this attempt is a sibling
-            // job at work. A check that finished before the attempt began, or a run that has not
-            // started again, is a rerun. The timestamps are one UTC format, so they order as text.
+            // A run still going whose jobs reported every judged check during this attempt is a
+            // sibling job at work. A check with only a result from before the attempt began, or a
+            // run that has not started again, is a rerun. The timestamps are one UTC format, so they order as text.
             let sibling = w.status == "in_progress"
                 && w.suite.is_some()
-                && counted.iter().any(|r| {
-                    r.suite == w.suite
-                        && match (&r.completed_at, &w.run_started_at) {
-                            (Some(done), Some(began)) => done >= began,
-                            _ => true,
-                        }
+                && counted.iter().any(|r| r.suite == w.suite)
+                && counted.iter().filter(|r| r.suite == w.suite).all(|r| {
+                    // Each check has a result from this attempt, whichever listed run it is.
+                    counted.iter().any(|o| {
+                        o.suite == w.suite
+                            && o.name == r.name
+                            && match (&o.completed_at, &w.run_started_at) {
+                                (Some(done), Some(began)) => done >= began,
+                                _ => true,
+                            }
+                    })
                 });
             unfinished_status(&w.status)
                 && newest(w)
