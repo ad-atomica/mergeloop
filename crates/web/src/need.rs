@@ -127,8 +127,10 @@ pub(crate) async fn next_need(
         _ => Reader::Agent,
     };
     let deadline = Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(MAX_WAIT));
+    // The PR's head, read from GitHub once a request, when an ejection is told against it.
+    let mut head = None;
     loop {
-        let view = read(&app, id, &repo, number, after, reader).await?;
+        let view = read(&app, id, &repo, number, &mut head, after, reader).await?;
         let seen = Some(view.id.as_str()) == after;
         let settled = matches!(view.needs, NeedKind::Merged | NeedKind::Off);
         if settled || (!seen && view.needs != NeedKind::Wait) {
@@ -147,6 +149,7 @@ async fn read(
     id: u64,
     repo: &RepoName,
     number: u64,
+    head: &mut Option<Option<String>>,
     after: Option<&str>,
     reader: Reader,
 ) -> Result<NeedView, ApiError> {
@@ -157,23 +160,48 @@ async fn read(
     let exit = exits.iter().find(|e| e.pr == number);
     let newest = app.store.events(id, repo, Some(number), 1).await?;
     let enqueued = app.store.last_enqueued(id, repo, number).await?;
+    // Only an ejection out of the queue is told against the PR's head.
+    let judged = exit
+        .filter(|e| e.outcome == "ejected" && status.queue.is_none())
+        .and_then(|e| e.head.as_deref());
+    if judged.is_some() && head.is_none() {
+        // Unread, the ejection is told as the PR's need, as before its head was kept.
+        let read = crate::api::installation(app, id)
+            .await?
+            .pull_head(repo, number)
+            .await;
+        *head = Some(match read {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                tracing::warn!(%repo, pr = number, error = %format!("{e:#}"), "could not read the PR head");
+                None
+            }
+        });
+    }
+    let head = head
+        .as_ref()
+        .filter(|_| judged.is_some())
+        .cloned()
+        .flatten();
     Ok(view(
         status,
         exit,
         newest.first(),
         enqueued.as_deref(),
+        head.as_deref(),
         after,
         reader,
     ))
 }
 
-/// The need of a PR, from where the queue has it, how it last left the queue, its newest event
-/// and when it last joined the queue. `after` is the need the agent saw last.
+/// The need of a PR, from where the queue has it, how it last left the queue, its newest event,
+/// when it last joined the queue and its head now. `after` is the need the agent saw last.
 fn view(
     status: PullStateView,
     exit: Option<&ExitRecord>,
     newest: Option<&EventRecord>,
     enqueued: Option<&str>,
+    head: Option<&str>,
     after: Option<&str>,
     reader: Reader,
 ) -> NeedView {
@@ -182,7 +210,13 @@ fn view(
     // not the newest event, that says so: a hold or a review ending is logged after it.
     let joining = status.queue.is_none()
         && matches!((exit, enqueued), (Some(e), Some(at)) if at > e.at.as_str());
-    let exit = exit.filter(|_| status.queue.is_none() && !joining);
+    // An ejection judged the head it names: one of an older head says nothing of the PR now,
+    // such as one the queue made before the agent pushed its fix.
+    let stale = matches!(
+        (exit.and_then(|e| e.head.as_deref()), head),
+        (Some(judged), Some(now)) if judged != now
+    );
+    let exit = exit.filter(|_| status.queue.is_none() && !joining && !stale);
     let mut need = match joining {
         true => Need {
             kind: NeedKind::Wait,
@@ -463,7 +497,7 @@ mod tests {
         let enqueued = newest
             .filter(|n| n.kind == "enqueued")
             .map(|n| n.at.as_str());
-        super::view(status, exit, newest, enqueued, after, Reader::Agent)
+        super::view(status, exit, newest, enqueued, None, after, Reader::Agent)
     }
 
     fn status(queue: Option<QueueView>) -> PullStateView {
@@ -514,6 +548,7 @@ mod tests {
             summary: Default::default(),
             enqueued_at: None,
             steps: None,
+            head: None,
             at: "2026-11-04T10:00:00.000Z".into(),
         }
     }
@@ -699,6 +734,29 @@ mod tests {
     }
 
     #[test]
+    fn an_ejection_of_an_older_head_is_not_the_prs_need() {
+        let ejected = ExitRecord {
+            head: Some("h1".into()),
+            ..exit(4, "ejected")
+        };
+        let need = |head| {
+            let v = super::view(
+                status(None),
+                Some(&ejected),
+                None,
+                None,
+                head,
+                None,
+                Reader::Agent,
+            );
+            v.needs
+        };
+        assert_eq!(need(Some("h1")), NeedKind::Ejected);
+        // The agent pushed its fix after the queue judged h1: it queues the PR again.
+        assert_eq!(need(Some("h2")), NeedKind::Queue);
+    }
+
+    #[test]
     fn a_pr_merged_outside_the_queue_briefs_merged() {
         let outside = ExitRecord {
             detail: "abc".into(),
@@ -745,6 +803,7 @@ mod tests {
             Some(&previous),
             Some(&held),
             Some("2026-11-04T10:05:00.000Z"),
+            None,
             Some(&removed.id),
             Reader::Agent,
         );
@@ -832,8 +891,15 @@ mod tests {
         for reader in [Reader::Agent, Reader::Daemon] {
             for layer in [None, Some(4)] {
                 for reason in reasons {
-                    let v =
-                        super::view(status(held(reason, layer)), None, None, None, None, reader);
+                    let v = super::view(
+                        status(held(reason, layer)),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        reader,
+                    );
                     assert_eq!(
                         unfilled(&v.brief),
                         None,
@@ -882,6 +948,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 Reader::Daemon,
             );
             assert_eq!(v.needs, kind);
@@ -911,12 +978,14 @@ mod tests {
             None,
             None,
             None,
+            None,
             Reader::Daemon,
         );
         assert!(threads.brief.contains("MERGELOOP_RESOLVE: <thread id>"));
         // Needs no agent works are as an agent reads them.
         let human = super::view(
             status(held(HoldReasonView::ReviewRequired, None)),
+            None,
             None,
             None,
             None,

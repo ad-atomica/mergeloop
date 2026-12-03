@@ -308,14 +308,209 @@ impl Installation {
             .await?;
         Ok(workflow_runs.iter().any(unfinished))
     }
+
+    /// Every check run and workflow run on `sha`, older attempts included.
+    pub async fn check_listing(&self, repo: &RepoName, sha: &str) -> Result<CheckListing> {
+        let check_runs = self
+            .all_pages(
+                &format!("/repos/{repo}/commits/{sha}/check-runs?filter=all"),
+                "check_runs",
+            )
+            .await?;
+        let workflow_runs = self
+            .all_pages(
+                &format!("/repos/{repo}/actions/runs?head_sha={sha}"),
+                "workflow_runs",
+            )
+            .await?;
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        Ok(CheckListing {
+            check_runs: check_runs
+                .iter()
+                .map(|r| ListedCheckRun {
+                    id: r["id"].as_u64().unwrap_or_default(),
+                    name: text(&r["name"]),
+                    status: text(&r["status"]),
+                    conclusion: r["conclusion"].as_str().map(str::to_owned),
+                    suite: r["check_suite"]["id"].as_u64(),
+                    completed_at: r["completed_at"].as_str().map(str::to_owned),
+                })
+                .collect(),
+            workflow_runs: workflow_runs
+                .iter()
+                .map(|w| ListedWorkflowRun {
+                    id: w["id"].as_u64().unwrap_or_default(),
+                    workflow_id: w["workflow_id"].as_u64().unwrap_or_default(),
+                    event: text(&w["event"]),
+                    status: text(&w["status"]),
+                    conclusion: w["conclusion"].as_str().map(str::to_owned),
+                    created_at: text(&w["created_at"]),
+                    suite: w["check_suite_id"].as_u64(),
+                    run_started_at: w["run_started_at"].as_str().map(str::to_owned),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Every check run and workflow run on one commit, as GitHub lists them: what a check-related
+/// ejection is kept with, to tell a race with a run GitHub had not listed yet from a real failure.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckListing {
+    pub check_runs: Vec<ListedCheckRun>,
+    pub workflow_runs: Vec<ListedWorkflowRun>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListedCheckRun {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub suite: Option<u64>,
+    /// When it finished, as GitHub's UTC timestamp.
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ListedWorkflowRun {
+    pub id: u64,
+    pub workflow_id: u64,
+    /// What started it: `pull_request`, `push` and so on.
+    pub event: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub created_at: String,
+    pub suite: Option<u64>,
+    /// When this attempt started, as GitHub's UTC timestamp: a rerun starts later than the check
+    /// runs of the attempt before it.
+    pub run_started_at: Option<String>,
+}
+
+impl CheckListing {
+    /// Whether a run on the commit that has yet to finish can still report one of the checks
+    /// `names`, or any check when `names` is empty: a check run of one not completed, or an
+    /// unfinished workflow run of a workflow whose check runs report one, as a second run of a
+    /// workflow replaces the first's results. A run of another workflow cannot.
+    pub fn rerunning(&self, names: &[String]) -> bool {
+        let named = |r: &&ListedCheckRun| names.is_empty() || names.contains(&r.name);
+        // A later run of a workflow replaces an earlier one, whose check runs no longer count.
+        let newest = |w: &ListedWorkflowRun| {
+            self.workflow_runs
+                .iter()
+                .all(|o| o.workflow_id != w.workflow_id || o.id <= w.id)
+        };
+        let replaced = |suite: Option<u64>| {
+            suite.is_some()
+                && self
+                    .workflow_runs
+                    .iter()
+                    .any(|w| w.suite == suite && !newest(w))
+        };
+        let counted: Vec<&ListedCheckRun> = self
+            .check_runs
+            .iter()
+            .filter(named)
+            .filter(|r| !replaced(r.suite))
+            .collect();
+        if counted.iter().any(|r| r.status != "completed") {
+            return true;
+        }
+        let reporting: Vec<u64> = self
+            .workflow_runs
+            .iter()
+            .filter(|w| {
+                w.suite.is_some()
+                    && self
+                        .check_runs
+                        .iter()
+                        .filter(named)
+                        .any(|r| r.suite == w.suite)
+            })
+            .map(|w| w.workflow_id)
+            .collect();
+        self.workflow_runs.iter().any(|w| {
+            // A run still going whose jobs reported every judged check during this attempt is a
+            // sibling job at work. A check with only a result from before the attempt began, or a
+            // run that has not started again, is a rerun. The timestamps are one UTC format, so they order as text.
+            let sibling = w.status == "in_progress"
+                && w.suite.is_some()
+                && counted.iter().any(|r| r.suite == w.suite)
+                && self
+                    .check_runs
+                    .iter()
+                    .filter(named)
+                    .filter(|r| {
+                        self.workflow_runs
+                            .iter()
+                            .any(|o| o.workflow_id == w.workflow_id && o.suite == r.suite)
+                    })
+                    .all(|r| {
+                        // Each check the workflow reports has a result from this attempt,
+                        // whichever suite's run listed an earlier one.
+                        self.check_runs.iter().any(|o| {
+                            o.suite == w.suite
+                                && o.name == r.name
+                                && match (&o.completed_at, &w.run_started_at) {
+                                    (Some(done), Some(began)) => done >= began,
+                                    _ => true,
+                                }
+                        })
+                    });
+            unfinished_status(&w.status)
+                && newest(w)
+                && !sibling
+                && (names.is_empty() || reporting.contains(&w.workflow_id))
+        })
+    }
+
+    /// Whether GitHub started a workflow run on the commit for a pull request event, as it does
+    /// when a PR's head moves.
+    pub fn pull_request_run(&self) -> bool {
+        self.workflow_runs
+            .iter()
+            .any(|w| matches!(w.event.as_str(), "pull_request" | "pull_request_target"))
+    }
+}
+
+impl std::fmt::Display for CheckListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ended = |status: &str, conclusion: &Option<String>| match conclusion {
+            Some(c) => format!("{status} {c}"),
+            None => status.to_owned(),
+        };
+        write!(f, "check runs:")?;
+        for r in &self.check_runs {
+            let suite = r.suite.map(|s| s.to_string()).unwrap_or_default();
+            let state = ended(&r.status, &r.conclusion);
+            write!(f, " {} ({}, suite {suite}) {state};", r.name, r.id)?;
+        }
+        write!(f, " workflow runs:")?;
+        for w in &self.workflow_runs {
+            let suite = w.suite.map(|s| s.to_string()).unwrap_or_default();
+            let state = ended(&w.status, &w.conclusion);
+            write!(
+                f,
+                " {} (workflow {}, {}, suite {suite}, created {}) {state};",
+                w.id, w.workflow_id, w.event, w.created_at
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether a workflow run has yet to finish: queued, waiting for an approval or its
 /// environment, or running.
 fn unfinished(workflow_run: &Value) -> bool {
+    workflow_run["status"]
+        .as_str()
+        .is_some_and(unfinished_status)
+}
+
+fn unfinished_status(status: &str) -> bool {
     matches!(
-        workflow_run["status"].as_str(),
-        Some("queued" | "pending" | "waiting" | "requested" | "in_progress")
+        status,
+        "queued" | "pending" | "waiting" | "requested" | "in_progress"
     )
 }
 
@@ -1089,5 +1284,63 @@ mod tests {
             c.verdict(&[]),
             (CheckState::Failed, vec!["lint".to_owned()])
         );
+    }
+
+    #[test]
+    fn only_a_run_of_a_checks_own_workflow_can_report_it_again() {
+        let check = |name: &str, status: &str, suite| ListedCheckRun {
+            id: 0,
+            name: name.into(),
+            status: status.into(),
+            conclusion: None,
+            suite: Some(suite),
+            ..Default::default()
+        };
+        let run = |workflow_id, status: &str, suite| ListedWorkflowRun {
+            id: 0,
+            workflow_id,
+            event: "pull_request".into(),
+            status: status.into(),
+            conclusion: None,
+            created_at: String::new(),
+            suite: Some(suite),
+            ..Default::default()
+        };
+        let ci = vec!["ci".to_owned()];
+        // ci failed in suite 1, of workflow 7; a deploy, workflow 9, waits for an approval.
+        let mut listing = CheckListing {
+            check_runs: vec![check("ci", "completed", 1), check("deploy", "waiting", 3)],
+            workflow_runs: vec![run(7, "completed", 1), run(9, "waiting", 3)],
+        };
+        assert!(!listing.rerunning(&ci));
+        assert!(listing.rerunning(&[]));
+        // A second run of workflow 7 is queued, with no check runs yet.
+        listing.workflow_runs.push(run(7, "queued", 2));
+        assert!(listing.rerunning(&ci));
+    }
+
+    #[test]
+    fn a_sibling_job_still_running_is_not_a_second_run_of_the_check() {
+        let listing = CheckListing {
+            check_runs: vec![ListedCheckRun {
+                id: 0,
+                name: "ci".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                suite: Some(1),
+                ..Default::default()
+            }],
+            workflow_runs: vec![ListedWorkflowRun {
+                id: 0,
+                workflow_id: 7,
+                event: "pull_request".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(1),
+                ..Default::default()
+            }],
+        };
+        assert!(!listing.rerunning(&["ci".to_owned()]));
     }
 }

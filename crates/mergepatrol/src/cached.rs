@@ -10,8 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mergepatrol_core::{CheckFailure, ConfigText, LabelSpec, Labels, PrNumber, RepoName};
 use mergepatrol_github::{
-    BranchMerge, BranchRules, Checks, Installation, MergeOutcome, PullRequest, RepoSnapshot,
-    SnapshotParts, queued,
+    BranchMerge, BranchRules, CheckListing, Checks, Installation, MergeOutcome, PullRequest,
+    RepoSnapshot, SnapshotParts, queued,
 };
 use mergepatrol_store::{BRANCH_RULES, Change, PrWrite, RepoReads, Store};
 use serde::Serialize;
@@ -385,6 +385,13 @@ impl GitHub for Cached<'_> {
     /// Read only while a required check goes unreported, so not kept.
     async fn workflows_running(&self, repo: &RepoName, sha: &str) -> Result<bool> {
         GitHub::workflows_running(self.gh, repo, sha).await
+    }
+    /// Read past the cache: what GitHub lists now, after a refused merge or for an ejection. The
+    /// kept checks of `sha` may be from before a run started again, so they are read anew.
+    async fn check_listing(&self, repo: &RepoName, sha: &str) -> Result<CheckListing> {
+        let listing = GitHub::check_listing(self.gh, repo, sha).await;
+        self.marking(repo, vec![key(format!("checks:{sha}"))], listing)
+            .await
     }
     async fn fixes_used(&self, repo: &RepoName, number: PrNumber) -> Result<u32> {
         self.gh.fixes_used(repo, number).await

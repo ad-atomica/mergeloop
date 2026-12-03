@@ -12,7 +12,10 @@ use mergepatrol_core::{
 };
 use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
-use mergepatrol_github::{BranchMerge, BranchRules, Checks, HeadRepository, RepoOwner, StackRef};
+use mergepatrol_github::{
+    BranchMerge, BranchRules, CheckListing, Checks, HeadRepository, ListedCheckRun,
+    ListedWorkflowRun, RepoOwner, StackRef,
+};
 use mergepatrol_store::{
     AgentTask, BillingStore, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord,
     ExitStats, FairUse, LoginCode, PrWrite, ReadCache, RepoReads, RepoState, ReviewAnswers,
@@ -118,6 +121,18 @@ struct State {
     outage: u32,
     /// Heads with a workflow run that has yet to finish, and no Actions check run.
     queued_workflows: Vec<String>,
+    /// Heads GitHub started no `pull_request` workflow run on.
+    no_pr_runs: Vec<String>,
+    /// Heads with an unfinished run of another workflow, which reports no check the PR has.
+    other_workflows: Vec<String>,
+    /// The required check that a second workflow run, not listed when the checks passed, starts
+    /// again on the head as its merge is asked for, and how many check reads it runs for:
+    /// GitHub refuses that merge.
+    restart_on_merge: Option<(String, u32)>,
+    /// The head that second run is on, and the check reads it has left.
+    restarted: Option<(String, u32)>,
+    /// How many merges were asked for.
+    merge_asks: u32,
     /// How many comments fail next.
     failing_comments: u32,
     /// How many label removals fail next.
@@ -359,6 +374,14 @@ impl Fake {
     /// As the asynchronous merge does: a stacked PR merges with every layer below it, or none.
     fn merge_now(&self, number: PrNumber, sha: &str, method: &str) -> Result<MergeOutcome> {
         let mut s = self.state.lock().unwrap();
+        s.merge_asks += 1;
+        if let Some((check, reads)) = s.restart_on_merge.take() {
+            let mut checks = s.checks_of(sha);
+            checks.insert(check, CheckState::Pending);
+            s.checks_on.insert(sha.to_owned(), checks);
+            s.queued_workflows.push(sha.to_owned());
+            s.restarted = Some((sha.to_owned(), reads));
+        }
         if s.head(number) != sha {
             return Ok(MergeOutcome::Rejected("head moved".into()));
         }
@@ -423,6 +446,11 @@ impl Fake {
         }
         s.merged.extend(layers);
         Ok(MergeOutcome::Merged { sha: trunk })
+    }
+
+    /// The branch heads a sandbox fetches for `unit`, bottom to top.
+    fn fetched(&self, unit: &Unit) -> Vec<String> {
+        self.with(|s| unit.layers.iter().map(|l| s.head(l.number)).collect())
     }
 
     fn with<T>(&self, f: impl FnOnce(&State) -> T) -> T {
@@ -568,6 +596,15 @@ impl GitHub for Fake {
         if let Some(action) = action {
             action(&mut s);
         }
+        if let Some((head, reads)) = s.restarted.as_mut().filter(|(h, _)| h == sha) {
+            *reads -= 1;
+            if *reads == 0 {
+                let head = head.clone();
+                s.checks_on.remove(&head);
+                s.queued_workflows.retain(|h| *h != head);
+                s.restarted = None;
+            }
+        }
         Ok(Checks {
             by_name: s.checks_of(sha),
             skipped: s.skipped.iter().cloned().collect(),
@@ -578,7 +615,76 @@ impl GitHub for Fake {
 
     async fn workflows_running(&self, _: &RepoName, sha: &str) -> Result<bool> {
         let s = self.state.lock().unwrap();
-        Ok(s.queued_workflows.iter().any(|h| h == sha))
+        let running = s.queued_workflows.iter().chain(&s.other_workflows);
+        Ok(running.into_iter().any(|h| h == sha))
+    }
+
+    async fn check_listing(&self, _: &RepoName, sha: &str) -> Result<CheckListing> {
+        let s = self.state.lock().unwrap();
+        let checks = s.checks_of(sha);
+        let check_runs = checks
+            .iter()
+            .enumerate()
+            .map(|(i, (name, state))| ListedCheckRun {
+                id: i as u64,
+                name: name.clone(),
+                status: match state {
+                    CheckState::Pending => "in_progress",
+                    _ => "completed",
+                }
+                .into(),
+                conclusion: match state {
+                    CheckState::Pending => None,
+                    CheckState::Passed => Some("success".into()),
+                    CheckState::Failed => Some("failure".into()),
+                },
+                suite: Some(1),
+                ..Default::default()
+            })
+            .collect();
+        let running = s.queued_workflows.iter().any(|h| h == sha);
+        let mut workflow_runs = match s.no_pr_runs.iter().any(|h| h == sha) {
+            true => Vec::new(),
+            false => vec![ListedWorkflowRun {
+                id: 1,
+                workflow_id: 1,
+                event: "pull_request".into(),
+                status: "completed".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(1),
+                ..Default::default()
+            }],
+        };
+        if running {
+            // A second run of the same workflow, started again over the first's results.
+            workflow_runs.push(ListedWorkflowRun {
+                id: 3,
+                workflow_id: 1,
+                event: "pull_request".into(),
+                status: "queued".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(3),
+                ..Default::default()
+            });
+        }
+        if s.other_workflows.iter().any(|h| h == sha) {
+            workflow_runs.push(ListedWorkflowRun {
+                id: 2,
+                workflow_id: 2,
+                event: "push".into(),
+                status: "waiting".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(2),
+                ..Default::default()
+            });
+        }
+        Ok(CheckListing {
+            check_runs,
+            workflow_runs,
+        })
     }
 
     async fn commit_messages(&self, _: &RepoName, number: PrNumber) -> Result<Vec<String>> {
@@ -877,14 +983,17 @@ impl Sandbox for Scripted {
             *n
         };
         if let Some(reason) = &self.fail {
-            return Ok(Event::RebaseFailed(reason.clone()));
+            return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
         }
         if let Some(why) = &self.unavailable {
             return Err(AgentUnavailable(why.clone()).into());
         }
         if self.conflicts_on.contains(&unit.number) {
             return Ok(match conflicts {
-                Conflicts::Resolve => Event::RebaseFailed("the agent could not resolve it".into()),
+                Conflicts::Resolve => Event::RebaseFailed(
+                    "the agent could not resolve it".into(),
+                    self.gh.fetched(unit),
+                ),
                 Conflicts::Leave => Event::RebaseConflict,
             });
         }
@@ -985,6 +1094,8 @@ struct Mem {
     events: Mutex<Vec<(PrNumber, String, String)>>,
     /// Each exit's PR, outcome, and title.
     exits: Mutex<Vec<(PrNumber, String, String)>>,
+    /// Each exit's PR, and the head its ejection judged.
+    exit_heads: Mutex<Vec<(PrNumber, Option<String>)>>,
     /// Each exit's PR, and its author's login as the history keeps it.
     exit_authors: Mutex<Vec<(PrNumber, Option<String>)>>,
     /// The PRs the build lane opened, each with the developer who holds its build.
@@ -1450,9 +1561,14 @@ impl Store for Mem {
         pr: PrNumber,
         outcome: &str,
         _: &str,
+        head: Option<&str>,
         summary: &PrSummary,
     ) -> Result<Option<StepTimes>> {
         let exit = (pr, outcome.into(), summary.title.clone());
+        self.exit_heads
+            .lock()
+            .unwrap()
+            .push((pr, head.map(str::to_owned)));
         self.exits.lock().unwrap().push(exit);
         let author = summary.author.as_ref().map(|a| a.login.clone());
         self.exit_authors.lock().unwrap().push((pr, author));
@@ -3310,7 +3426,28 @@ async fn a_required_check_that_never_finishes_ejects_without_a_fix() {
     assert!(start.elapsed() >= CHECKS_TIMEOUT);
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "ejected"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "checks-read",
+            "ejected"
+        ]
+    );
+    // The exit names the head it judged, and keeps what GitHub listed of its checks.
+    let head = run.gh.with(|s| s.head(1));
+    assert_eq!(
+        *run.store.exit_heads.lock().unwrap(),
+        [(1, Some(head.clone()))]
+    );
+    let read = messages(&run, 1, "checks-read");
+    assert!(
+        read[0].starts_with(&format!("{head}: check runs: ")),
+        "{read:?}"
+    );
+    assert!(
+        read[0].contains("e2e (1, suite 1) in_progress;"),
+        "{read:?}"
     );
     assert!(run.rebase.fixed().is_empty());
     assert_eq!(run.labels(1), [FAILED]);
@@ -3434,6 +3571,118 @@ async fn missing_checks_are_not_blamed_on_another_layers_stale_head() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_published_head_that_started_no_pull_request_run_says_so() {
+    let run = Run::on_the_lane(Fake::new(sift_required));
+    run.gh.then(|s| {
+        let only_ci = BTreeMap::from([("ci".to_owned(), CheckState::Passed)]);
+        s.checks_on.insert(s.head(1), only_ci);
+        // Only a push-event run started on the published head.
+        s.no_pr_runs.push(s.head(1));
+    });
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    let comment = last_comment(&run);
+    assert!(
+        comment.contains("GitHub started no pull_request workflow run on")
+            && comment.contains("so its required checks never ran: sift")
+            && !comment.contains("Does a workflow"),
+        "{comment}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_requeued_head_gets_its_own_missing_checks_clock() {
+    let run = Run::on_the_lane(Fake::new(sift_required));
+    renamed_sift(&run, false);
+    run.tick().await;
+    assert_eq!(run.kinds(1).last().unwrap(), "ejected");
+    // The author pushes and queues it again, and the new head is still without `sift`.
+    run.gh.with_mut(|s| {
+        s.push(1, "pr-1-v9");
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.labels = vec![TRIGGER.into()];
+    });
+    renamed_sift(&run, false);
+    let start = tokio::time::Instant::now();
+    run.drain().await;
+    assert!(
+        start.elapsed() >= CHECKS_MISSING_FOR,
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(run.exits().len(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn checks_that_start_again_as_the_merge_is_asked_for_are_waited_on() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+        s.restart_on_merge = Some(("ci".into(), 3));
+    }));
+    run.tick().await;
+    assert_eq!(run.merged(), [1]);
+    assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
+    assert!(!run.kinds(1).contains(&"ejected".to_owned()));
+    assert_eq!(run.gh.with(|s| s.merge_asks), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_checks_start_again_as_its_merge_is_asked_for_waits_for_them() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.required = vec!["ci".into()];
+        s.restart_on_merge = Some(("ci".into(), 3));
+    }));
+    run.drain().await;
+    // PR 1 waits in the lane for the run, rather than being ejected.
+    assert_eq!(messages(&run, 1, "held"), ["its checks are running: ci"]);
+    for _ in 0..5 {
+        run.tick().await;
+    }
+    assert_eq!(run.merged(), [2, 1]);
+    assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
+    assert!(
+        run.exits()
+            .iter()
+            .all(|(_, outcome, _)| outcome == "merged")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_another_workflow_does_not_hold_a_merge() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+    }));
+    // A deploy waits for an approval on the head; it reports no required check.
+    run.gh.then(|s| s.other_workflows.push(s.head(1)));
+    let start = tokio::time::Instant::now();
+    run.tick().await;
+    assert!(start.elapsed() < CHECKS_POLL, "{:?}", start.elapsed());
+    assert_eq!(run.merged(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_waits_for_a_workflow_run_still_running_on_the_head() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+    }));
+    // Every required check passed, but a second run of the head's workflows is queued.
+    run.gh.then(|s| s.queued_workflows.push(s.head(1)));
+    for _ in 0..3 {
+        run.gh.then(|_| {});
+    }
+    run.gh.then(|s| s.queued_workflows.clear());
+    let start = tokio::time::Instant::now();
+    run.tick().await;
+    assert!(start.elapsed() >= CHECKS_POLL * 3, "{:?}", start.elapsed());
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.gh.with(|s| s.merge_asks), 1);
+}
+
 fn sift_required(s: &mut State) {
     s.add_pr(1);
     s.required = vec!["ci".into(), "sift".into()];
@@ -3450,7 +3699,13 @@ async fn a_required_check_that_never_reports_ejects_once_ci_is_done_naming_it() 
     assert!(start.elapsed() < CHECKS_MISSING_FOR + Duration::from_secs(60));
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "ejected"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "checks-read",
+            "ejected"
+        ]
     );
     assert!(run.rebase.fixed().is_empty());
     assert_eq!(run.labels(1), [FAILED]);
@@ -4425,6 +4680,7 @@ async fn a_failed_batch_is_bisected_to_the_pr_that_broke_it() {
             "published",
             "fixing",
             "published",
+            "checks-read",
             "ejected"
         ]
     );
@@ -6217,3 +6473,8 @@ async fn a_webhook_before_github_shows_the_push_stops_the_job_on_a_later_tick() 
     assert!(waited >= Duration::from_secs(60), "{waited:?}");
     assert!(waited <= Duration::from_secs(70), "{waited:?}");
 }
+mod exit_head_lag_regression;
+mod exit_head_regression;
+mod failed_restack_exit_head;
+mod initial_rebase_exit_head_regression;
+mod push_during_initial_rebase_regression;

@@ -382,7 +382,12 @@ async fn run(ctx: &Ctx, gh: &Installation, w: Wanted, claim: Claim) {
             ok(record_all(ctx, key, &prs, "rerun-failed", &why).await);
             None
         }
-        Ok(Event::RebaseFailed(why) | Event::FixFailed(why) | Event::FixGaveUp(why)) => Some(why),
+        Ok(
+            Event::RebaseFailed(why, _)
+            | Event::RestackFailed(why, _)
+            | Event::FixFailed(why)
+            | Event::FixGaveUp(why),
+        ) => Some(why),
         // A check reads the new title only on a new run: the lane's recheck, which it guards.
         Ok(Event::Retitled) => Some("the agent set a new title, for the lane to recheck".into()),
         Ok(event) => Some(format!("{event:?}")),
