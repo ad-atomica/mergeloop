@@ -65,6 +65,8 @@ pub struct ExitRecord {
     pub enqueued_at: Option<String>,
     /// `None` with `enqueued_at`.
     pub steps: Option<StepTimes>,
+    /// The PR head the queue judged when it ejected the PR. `None` for other exits.
+    pub head: Option<String>,
     pub at: String,
 }
 
@@ -170,13 +172,15 @@ pub trait Store: ReadCache + ReviewStore {
         pr: PrNumber,
     ) -> Result<Option<String>>;
     /// A PR left the queue. Its time in the queue runs from its last `enqueued` event. Returns
-    /// where that time went: none for a PR that left before it joined.
+    /// where that time went: none for a PR that left before it joined. `head` is the PR head an
+    /// ejection judged.
     async fn record_exit(
         &self,
         key: &LaneKey,
         pr: PrNumber,
         outcome: &str,
         detail: &str,
+        head: Option<&str>,
         summary: &PrSummary,
     ) -> Result<Option<StepTimes>>;
     /// Those of `prs` that the build lane opened, each with the developer who holds its build,
@@ -589,6 +593,7 @@ fn exit_record(row: &sqlx::postgres::PgRow) -> Result<ExitRecord> {
             .map(serde_json::from_value)
             .transpose()?,
         enqueued_at: row.get("enqueued_at"),
+        head: row.get("head"),
         at: row.get("at"),
     })
 }
@@ -723,6 +728,7 @@ impl Store for PgStore {
         pr: PrNumber,
         outcome: &str,
         detail: &str,
+        head: Option<&str>,
         summary: &PrSummary,
     ) -> Result<Option<StepTimes>> {
         // From the time it last joined: none for a PR ejected before it joined.
@@ -748,8 +754,8 @@ impl Store for PgStore {
         let steps = enqueued_at.map(|_| step_times(&events));
         sqlx::query(
             "INSERT INTO exits
-                (installation_id, repo, trunk, pr, outcome, detail, summary, enqueued_at, steps)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), $9)",
+                (installation_id, repo, trunk, pr, outcome, detail, summary, enqueued_at, steps, head)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, to_timestamp($8), $9, $10)",
         )
         .bind(key.installation_id as i64)
         .bind(key.repo.to_string())
@@ -760,6 +766,7 @@ impl Store for PgStore {
         .bind(serde_json::to_value(summary)?)
         .bind(enqueued_at)
         .bind(steps.as_ref().map(serde_json::to_value).transpose()?)
+        .bind(head)
         .execute(&self.pool)
         .await?;
         Ok(steps)
@@ -828,7 +835,7 @@ impl Store for PgStore {
 
     async fn exits(&self, q: &ExitQuery<'_>) -> Result<Vec<ExitRecord>> {
         let rows = sqlx::query(
-            r#"SELECT id, repo, trunk, pr, outcome, detail, summary, steps,
+            r#"SELECT id, repo, trunk, pr, outcome, detail, summary, steps, head,
                 to_char(enqueued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS enqueued_at,
                 to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at
              FROM exits
@@ -863,7 +870,7 @@ impl Store for PgStore {
     ) -> Result<Vec<ExitRecord>> {
         let prs: Vec<i64> = prs.iter().map(|pr| *pr as i64).collect();
         let rows = sqlx::query(
-            r#"SELECT DISTINCT ON (pr) id, repo, trunk, pr, outcome, detail, summary, steps,
+            r#"SELECT DISTINCT ON (pr) id, repo, trunk, pr, outcome, detail, summary, steps, head,
                 to_char(enqueued_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS enqueued_at,
                 to_char(at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at
              FROM exits
@@ -1753,7 +1760,7 @@ mod tests {
         store.record(&key, 7, "enqueued", "added").await.unwrap();
         assert!(!store.has_left(&key, 7).await.unwrap());
         store
-            .record_exit(&key, 7, "merged", "s", &summary)
+            .record_exit(&key, 7, "merged", "s", None, &summary)
             .await
             .unwrap();
         assert!(store.has_left(&key, 7).await.unwrap());
@@ -2068,7 +2075,14 @@ mod tests {
             .await
             .unwrap();
         store
-            .record_exit(&lane(&old, "main"), 7, "merged", "s", &PrSummary::default())
+            .record_exit(
+                &lane(&old, "main"),
+                7,
+                "merged",
+                "s",
+                None,
+                &PrSummary::default(),
+            )
             .await
             .unwrap();
         store
@@ -2268,23 +2282,23 @@ mod tests {
             .await
             .unwrap();
         let steps = store
-            .record_exit(&a, 1, "merged", "abc", &summary)
+            .record_exit(&a, 1, "merged", "abc", None, &summary)
             .await
             .unwrap();
         assert!(steps.is_some_and(|s| s[&Step::Waiting] > 3599.0));
         store.record(&b, 2, "enqueued", "").await.unwrap();
         store
-            .record_exit(&b, 2, "ejected", "no", &summary)
+            .record_exit(&b, 2, "ejected", "no", Some("h2"), &summary)
             .await
             .unwrap();
         // Ejected before it joined.
         let steps = store
-            .record_exit(&b, 3, "ejected", "fork", &summary)
+            .record_exit(&b, 3, "ejected", "fork", None, &summary)
             .await
             .unwrap();
         assert_eq!(steps, None);
         store
-            .record_exit(&b, 4, "dequeued", "", &summary)
+            .record_exit(&b, 4, "dequeued", "", None, &summary)
             .await
             .unwrap();
 
@@ -2305,6 +2319,8 @@ mod tests {
         assert_eq!(exits.iter().map(|e| e.pr).collect::<Vec<_>>(), [4, 3, 2, 1]);
         assert_eq!(exits[3].summary, summary);
         assert_eq!(exits[3].detail, "abc");
+        assert_eq!(exits[3].head, None);
+        assert_eq!(exits[2].head.as_deref(), Some("h2"));
         assert!(exits[3].enqueued_at.is_some());
         assert_eq!(exits[1].enqueued_at, None);
         assert_eq!(exits[1].steps, None);
@@ -2401,7 +2417,7 @@ mod tests {
         // PR 2 joined again, and left again: its last exit counts.
         store.record(&b, 2, "enqueued", "").await.unwrap();
         store
-            .record_exit(&b, 2, "merged", "def", &summary)
+            .record_exit(&b, 2, "merged", "def", None, &summary)
             .await
             .unwrap();
         let last = store.last_exits(1, &b.repo, &[2, 3, 9]).await.unwrap();
@@ -2436,12 +2452,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .record_exit(&a, 1, "merged", "abc", &by_login("ann", "old"))
+            .record_exit(&a, 1, "merged", "abc", None, &by_login("ann", "old"))
             .await
             .unwrap();
         store.record(&b, 2, "enqueued", "").await.unwrap();
         store
-            .record_exit(&b, 2, "ejected", "no", &by_login("ann", "new"))
+            .record_exit(&b, 2, "ejected", "no", None, &by_login("ann", "new"))
             .await
             .unwrap();
         store.record(&b, 3, "enqueued", "").await.unwrap();
@@ -2450,12 +2466,12 @@ mod tests {
             .await
             .unwrap();
         store
-            .record_exit(&b, 3, "merged", "def", &by_login("bob", "b"))
+            .record_exit(&b, 3, "merged", "def", None, &by_login("bob", "b"))
             .await
             .unwrap();
         // A deleted account counts in every repo's numbers, but for no developer.
         store
-            .record_exit(&b, 4, "dequeued", "", &PrSummary::default())
+            .record_exit(&b, 4, "dequeued", "", None, &PrSummary::default())
             .await
             .unwrap();
         // A run on a PR still in the queue has no author yet.

@@ -14,7 +14,9 @@ pub use app::{
     App, AsUser, GitHub, HookDelivery, Installation, InstallationInfo, RateLimited, RepoInfo,
     ScopedToken, revoke_token,
 };
-pub use checks::{BranchRules, CheckState, Checks};
+pub use checks::{
+    BranchRules, CheckListing, CheckState, Checks, ListedCheckRun, ListedWorkflowRun,
+};
 pub use codeowners::CodeOwners;
 pub use files::{BranchFile, ConfigFile, GitObject, ObjectsAt, Proposal, PullRef, SYMLINK_MODE};
 pub use issues::{Issue, LanePull, Listed};

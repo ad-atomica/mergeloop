@@ -37,6 +37,7 @@ pub enum Phase {
     },
     Merging {
         head: String,
+        base: String,
     },
 }
 
@@ -67,6 +68,14 @@ pub enum EjectReason {
         published: String,
         seen: String,
     },
+    /// A PR's required checks never reported on `published`, which MergeLoop pushed to it and
+    /// GitHub shows as its head, because GitHub started no `pull_request` workflow run for it,
+    /// though one ran on the PR's head before.
+    NoRunStarted {
+        number: PrNumber,
+        published: String,
+        checks: Vec<String>,
+    },
     /// What the queue would have to do to a fork PR, it may not.
     Fork(String),
 }
@@ -93,7 +102,22 @@ impl EjectReason {
             Self::ChecksTimedOut(_) => "checks-timed-out",
             Self::ChecksMissing(_) => "checks-missing",
             Self::HeadNotFollowed { .. } => "head-not-followed",
+            Self::NoRunStarted { .. } => "no-run-started",
             Self::Fork(_) => "fork",
+        }
+    }
+
+    /// Whether the queue ejected the PR over what it read of its checks.
+    pub fn judged_checks(&self) -> bool {
+        match self {
+            Self::ChecksFailed { .. }
+            | Self::FixFailed { .. }
+            | Self::MergeRejected(_)
+            | Self::ChecksTimedOut(_)
+            | Self::ChecksMissing(_)
+            | Self::HeadNotFollowed { .. }
+            | Self::NoRunStarted { .. } => true,
+            Self::RebaseFailed(_) | Self::BaseMovedOutsideQueue | Self::Fork(_) => false,
         }
     }
 }
@@ -141,6 +165,15 @@ impl std::fmt::Display for EjectReason {
             } => write!(
                 f,
                 "GitHub did not move #{number} to {published}, which MergeLoop pushed to its branch: it still shows {seen}, so its checks never ran. Push to the branch to make GitHub follow it"
+            ),
+            Self::NoRunStarted {
+                number,
+                published,
+                checks,
+            } => write!(
+                f,
+                "GitHub started no pull_request workflow run on {published}, which MergeLoop pushed to #{number}, so its required checks never ran: {}. Push to the branch to make GitHub run CI",
+                checks.join(", ")
             ),
             Self::Fork(r) => f.write_str(r),
         }
@@ -190,6 +223,9 @@ pub enum Event {
     OnHold(Hold),
     Merged,
     MergeRejected(String),
+    /// GitHub refused the merge because checks on the head run again, as a second workflow run
+    /// that was not listed when they passed: it waits for them.
+    ChecksRestarted,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -245,9 +281,9 @@ impl Job {
             (P::Rebasing, E::RebaseFailed(r)) => Transition::Ejected(EjectReason::RebaseFailed(r)),
             (P::Rebasing, E::RebaseConflict) => Transition::Held(Hold::PrepRebasing),
 
-            (P::AwaitingChecks { head, .. }, E::ChecksPassed) => {
-                let head = head.clone();
-                self.with(P::Merging { head })
+            (P::AwaitingChecks { head, base }, E::ChecksPassed) => {
+                let (head, base) = (head.clone(), base.clone());
+                self.with(P::Merging { head, base })
             }
             (P::AwaitingChecks { head, base }, E::ChecksRerunnable { failed, runs }) => {
                 let phase = P::Rerunning {
@@ -317,6 +353,10 @@ impl Job {
             (P::Merging { .. }, E::MergeRejected(r)) => {
                 Transition::Ejected(EjectReason::MergeRejected(r))
             }
+            (P::Merging { head, base }, E::ChecksRestarted) => {
+                let (head, base) = (head.clone(), base.clone());
+                self.with(P::AwaitingChecks { head, base })
+            }
 
             // New code from the author earns new fixes.
             (_, E::HeadMoved) => Transition::Continue(Job {
@@ -384,8 +424,21 @@ mod tests {
         let Transition::Continue(job) = job.step(Event::ChecksPassed) else {
             panic!()
         };
-        assert_eq!(job.phase, Phase::Merging { head: "h1".into() });
-        assert_eq!(job.step(Event::Merged), Transition::Merged);
+        let merging = Phase::Merging {
+            head: "h1".into(),
+            base: "b1".into(),
+        };
+        assert_eq!(job.phase, merging);
+        assert_eq!(job.clone().step(Event::Merged), Transition::Merged);
+        // Checks that run again when the merge is asked for are waited on, not ejected for.
+        let Transition::Continue(job) = job.step(Event::ChecksRestarted) else {
+            panic!()
+        };
+        let awaiting = Phase::AwaitingChecks {
+            head: "h1".into(),
+            base: "b1".into(),
+        };
+        assert_eq!(job.phase, awaiting);
     }
 
     #[test]
