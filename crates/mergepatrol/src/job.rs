@@ -15,13 +15,13 @@ use mergepatrol_core::{
     Panel, RESOLVED_BY, SentBack, Spend, SpendTask, UPDATED_BY, Verdict, Vote, merge_reviews,
     most_first,
 };
-use mergepatrol_executor::AgentTimedOut;
 use mergepatrol_executor::protocol::{
     ANSWER_FILE, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, RESULT_FILE, REVIEW_FILE,
     ResolverSpec, ReviewOutput, Task, Update,
 };
 use mergepatrol_executor::proxy::Api;
 use mergepatrol_executor::remote;
+use mergepatrol_executor::{AgentTimedOut, AgentUnavailable};
 use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
@@ -98,8 +98,13 @@ async fn run_to(spec: &JobSpec, out: &Path) -> Result<()> {
         Err(e) if AgentTimedOut::caused(&e) => JobOutcome::TimedOut {
             reason: format!("{e:#}"),
         },
-        Err(e) => JobOutcome::Failed {
-            reason: format!("{e:#}"),
+        Err(e) => match AgentUnavailable::of(&e) {
+            Some(why) => JobOutcome::Unavailable {
+                reason: why.to_string(),
+            },
+            None => JobOutcome::Failed {
+                reason: format!("{e:#}"),
+            },
         },
     };
     let _ = tokio::fs::remove_dir_all(&repo_dir).await;
@@ -470,6 +475,7 @@ impl Job<'_> {
             Outcome::GaveUp(reason) => bail!("the resolver gave up: {reason}"),
             Outcome::Failed(why) => bail!("the resolver failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why).into()),
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != stopped_at {
             bail!("the agent moved HEAD");
@@ -576,6 +582,7 @@ impl Job<'_> {
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
             Outcome::Failed(why) => bail!("the agent failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why.clone()).into()),
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
@@ -881,6 +888,7 @@ impl Job<'_> {
             &run,
         );
         match &run.outcome {
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
             Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
             Outcome::GaveUp(why) => bail!("the agent gave up: {why}"),
             Outcome::Resolved if !done => bail!("the agent answered nothing"),
@@ -1229,9 +1237,10 @@ impl Job<'_> {
 fn cast(run: &Resolution) -> Vote {
     match &run.outcome {
         Outcome::Resolved => vote(&run.text),
-        Outcome::GaveUp(why) | Outcome::Failed(why) | Outcome::TimedOut(why) => {
-            abstain(why.clone())
-        }
+        Outcome::GaveUp(why)
+        | Outcome::Failed(why)
+        | Outcome::TimedOut(why)
+        | Outcome::Unavailable(why) => abstain(why.clone()),
     }
 }
 

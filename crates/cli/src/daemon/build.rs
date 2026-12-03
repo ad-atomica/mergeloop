@@ -389,7 +389,9 @@ pub(super) fn stuck_by(outcome: &Outcome) -> Option<String> {
     match outcome {
         Outcome::Resolved => None,
         Outcome::GaveUp(why) => Some(format!("The agent gave up: {why}")),
-        Outcome::Failed(why) | Outcome::TimedOut(why) => Some(format!("The agent failed: {why}")),
+        Outcome::Failed(why) | Outcome::TimedOut(why) | Outcome::Unavailable(why) => {
+            Some(format!("The agent failed: {why}"))
+        }
     }
 }
 

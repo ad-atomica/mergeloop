@@ -180,6 +180,11 @@ pub enum JobOutcome {
     TimedOut {
         reason: String,
     },
+    /// The model provider would not run the agent. Not the PR's failure either, and the job did
+    /// no work: it does not count toward the workspace's fair use.
+    Unavailable {
+        reason: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

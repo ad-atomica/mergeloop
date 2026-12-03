@@ -213,6 +213,9 @@ pub enum Outcome {
     /// The run outlasted its time. That says nothing of the PR: the agent may be slow, or its
     /// machine may be, so the work is asked again, not ejected.
     TimedOut(String),
+    /// The model provider would not run the agent: the key has no credit or was refused, or the
+    /// provider is over its limit or down. That says nothing of the PR either.
+    Unavailable(String),
 }
 
 #[async_trait]
