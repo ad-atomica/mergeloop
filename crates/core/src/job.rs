@@ -224,6 +224,9 @@ pub enum Event {
         head: String,
     },
     FixFailed(String),
+    /// The fix is published on its layer, and the layers above could not go onto it: why, and the
+    /// layers' heads the restack fetched, which include the fix.
+    RestackFailed(String, Vec<String>),
     /// The agent found nothing in the code to fix, and said why.
     FixGaveUp(String),
     /// What failed was the PR's title, which the agent's new title now replaces.
@@ -340,8 +343,8 @@ impl Job {
                 let base = base.clone();
                 self.with(P::AwaitingChecks { head, base })
             }
-            (P::Fixing { failed, .. }, E::FixFailed(reason))
-            | (P::Rechecking { failed, .. }, E::FixFailed(reason)) => {
+            (P::Fixing { failed, .. }, E::FixFailed(reason) | E::RestackFailed(reason, _))
+            | (P::Rechecking { failed, .. }, E::FixFailed(reason) | E::RestackFailed(reason, _)) => {
                 Transition::Ejected(EjectReason::FixFailed {
                     checks: failed.clone(),
                     reason,

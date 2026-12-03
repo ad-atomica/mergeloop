@@ -3632,6 +3632,10 @@ async fn run_job(
                     .fix(at, &now, failing, head, below, &failures)
                     .await?;
                 published_at = Instant::now();
+                // What the restack judged, with the fix below already published.
+                if let Event::RestackFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 if let Event::Fixed { head } = &event {
                     heads = now.branch_heads(gh, repo).await?;
                     record_all(ctx, key, &prs, "published", head).await?;
@@ -3668,6 +3672,9 @@ async fn run_job(
                 comment_all(gh, repo, &prs, &comment).await?;
                 let event = sandbox.recheck(at, &now, failing, &heads[failing]).await?;
                 published_at = Instant::now();
+                if let Event::RestackFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 if let Event::Fixed { head } = &event {
                     heads = now.branch_heads(gh, repo).await?;
                     lane.set_recheck(unit.number, heads[failing].clone(), failed.clone());
@@ -3857,7 +3864,9 @@ impl JobSandbox<'_> {
             .await?;
         Ok(match restacked {
             Event::Rebased { head, .. } => Event::Fixed { head },
-            Event::RebaseFailed(r, _) => Event::FixFailed(format!("restacking after it: {r}")),
+            Event::RebaseFailed(r, fetched) => {
+                Event::RestackFailed(format!("restacking after it: {r}"), fetched)
+            }
             event => event,
         })
     }

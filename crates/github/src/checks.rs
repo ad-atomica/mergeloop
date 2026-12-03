@@ -436,17 +436,27 @@ impl CheckListing {
             let sibling = w.status == "in_progress"
                 && w.suite.is_some()
                 && counted.iter().any(|r| r.suite == w.suite)
-                && counted.iter().filter(|r| r.suite == w.suite).all(|r| {
-                    // Each check has a result from this attempt, whichever listed run it is.
-                    counted.iter().any(|o| {
-                        o.suite == w.suite
-                            && o.name == r.name
-                            && match (&o.completed_at, &w.run_started_at) {
-                                (Some(done), Some(began)) => done >= began,
-                                _ => true,
-                            }
+                && self
+                    .check_runs
+                    .iter()
+                    .filter(named)
+                    .filter(|r| {
+                        self.workflow_runs
+                            .iter()
+                            .any(|o| o.workflow_id == w.workflow_id && o.suite == r.suite)
                     })
-                });
+                    .all(|r| {
+                        // Each check the workflow reports has a result from this attempt,
+                        // whichever suite's run listed an earlier one.
+                        self.check_runs.iter().any(|o| {
+                            o.suite == w.suite
+                                && o.name == r.name
+                                && match (&o.completed_at, &w.run_started_at) {
+                                    (Some(done), Some(began)) => done >= began,
+                                    _ => true,
+                                }
+                        })
+                    });
             unfinished_status(&w.status)
                 && newest(w)
                 && !sibling
