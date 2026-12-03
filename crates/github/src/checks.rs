@@ -340,6 +340,7 @@ impl Installation {
                     status: text(&r["status"]),
                     conclusion: r["conclusion"].as_str().map(str::to_owned),
                     suite: r["check_suite"]["id"].as_u64(),
+                    completed_at: r["completed_at"].as_str().map(str::to_owned),
                 })
                 .collect(),
             workflow_runs: workflow_runs
@@ -352,6 +353,7 @@ impl Installation {
                     conclusion: w["conclusion"].as_str().map(str::to_owned),
                     created_at: text(&w["created_at"]),
                     suite: w["check_suite_id"].as_u64(),
+                    run_started_at: w["run_started_at"].as_str().map(str::to_owned),
                 })
                 .collect(),
         })
@@ -366,16 +368,18 @@ pub struct CheckListing {
     pub workflow_runs: Vec<ListedWorkflowRun>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ListedCheckRun {
     pub id: u64,
     pub name: String,
     pub status: String,
     pub conclusion: Option<String>,
     pub suite: Option<u64>,
+    /// When it finished, as GitHub's UTC timestamp.
+    pub completed_at: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ListedWorkflowRun {
     pub id: u64,
     pub workflow_id: u64,
@@ -385,6 +389,9 @@ pub struct ListedWorkflowRun {
     pub conclusion: Option<String>,
     pub created_at: String,
     pub suite: Option<u64>,
+    /// When this attempt started, as GitHub's UTC timestamp: a rerun starts later than the check
+    /// runs of the attempt before it.
+    pub run_started_at: Option<String>,
 }
 
 impl CheckListing {
@@ -430,11 +437,18 @@ impl CheckListing {
             .map(|w| w.workflow_id)
             .collect();
         self.workflow_runs.iter().any(|w| {
-            // A run still going whose jobs reported the check is a sibling job at work. A run that
-            // has not started again, over a check it already reported, is a rerun.
+            // A run still going whose jobs reported the check during this attempt is a sibling
+            // job at work. A check that finished before the attempt began, or a run that has not
+            // started again, is a rerun. The timestamps are one UTC format, so they order as text.
             let sibling = w.status == "in_progress"
                 && w.suite.is_some()
-                && counted.iter().any(|r| r.suite == w.suite);
+                && counted.iter().any(|r| {
+                    r.suite == w.suite
+                        && match (&r.completed_at, &w.run_started_at) {
+                            (Some(done), Some(began)) => done >= began,
+                            _ => true,
+                        }
+                });
             unfinished_status(&w.status)
                 && newest(w)
                 && !sibling
@@ -1121,6 +1135,7 @@ mod tests {
             status: status.into(),
             conclusion: None,
             suite: Some(suite),
+            ..Default::default()
         };
         let run = |workflow_id, status: &str, suite| ListedWorkflowRun {
             id: 0,
@@ -1130,6 +1145,7 @@ mod tests {
             conclusion: None,
             created_at: String::new(),
             suite: Some(suite),
+            ..Default::default()
         };
         let ci = vec!["ci".to_owned()];
         // ci failed in suite 1, of workflow 7; a deploy, workflow 9, waits for an approval.
@@ -1153,6 +1169,7 @@ mod tests {
                 status: "completed".into(),
                 conclusion: Some("success".into()),
                 suite: Some(1),
+                ..Default::default()
             }],
             workflow_runs: vec![ListedWorkflowRun {
                 id: 0,
@@ -1162,6 +1179,7 @@ mod tests {
                 conclusion: None,
                 created_at: String::new(),
                 suite: Some(1),
+                ..Default::default()
             }],
         };
         assert!(!listing.rerunning(&["ci".to_owned()]));

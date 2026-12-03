@@ -639,6 +639,7 @@ impl GitHub for Fake {
                     CheckState::Failed => Some("failure".into()),
                 },
                 suite: Some(1),
+                ..Default::default()
             })
             .collect();
         let running = s.queued_workflows.iter().any(|h| h == sha);
@@ -652,6 +653,7 @@ impl GitHub for Fake {
                 conclusion: None,
                 created_at: String::new(),
                 suite: Some(1),
+                ..Default::default()
             }],
         };
         if running {
@@ -664,6 +666,7 @@ impl GitHub for Fake {
                 conclusion: None,
                 created_at: String::new(),
                 suite: Some(3),
+                ..Default::default()
             });
         }
         if s.other_workflows.iter().any(|h| h == sha) {
@@ -675,6 +678,7 @@ impl GitHub for Fake {
                 conclusion: None,
                 created_at: String::new(),
                 suite: Some(2),
+                ..Default::default()
             });
         }
         Ok(CheckListing {

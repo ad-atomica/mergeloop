@@ -15,6 +15,7 @@ fn a_queued_rerun_with_its_previous_success_is_still_running() {
             status: "completed".into(),
             conclusion: Some("success".into()),
             suite: Some(10),
+            ..Default::default()
         }],
         workflow_runs: vec![ListedWorkflowRun {
             id: 1,
@@ -24,6 +25,7 @@ fn a_queued_rerun_with_its_previous_success_is_still_running() {
             conclusion: None,
             created_at: "2026-12-03T10:00:00Z".into(),
             suite: Some(10),
+            ..Default::default()
         }],
     };
     assert!(

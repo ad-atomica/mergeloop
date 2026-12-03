@@ -13,6 +13,7 @@ fn workflow(id: u64, status: &str) -> ListedWorkflowRun {
         conclusion: (status == "completed").then(|| "success".into()),
         created_at: format!("2026-12-03T10:00:0{id}Z"),
         suite: Some(id * 10),
+        ..Default::default()
     }
 }
 
@@ -23,6 +24,7 @@ fn check(id: u64, status: &str) -> ListedCheckRun {
         status: status.into(),
         conclusion: (status == "completed").then(|| "success".into()),
         suite: Some(id * 10),
+        ..Default::default()
     }
 }
 
