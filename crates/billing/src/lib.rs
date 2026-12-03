@@ -168,7 +168,8 @@ impl Billing {
         Ok(())
     }
 
-    /// A job started, on a repo that is `private` or not.
+    /// A job the model provider ran, on a repo that is `private` or not. A job the provider would
+    /// not run is not counted.
     pub async fn job(&self, installation_id: u64, private: bool, now: i64) -> Result<()> {
         if private {
             return Ok(());

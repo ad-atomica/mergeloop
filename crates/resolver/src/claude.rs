@@ -4,6 +4,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mergepatrol_core::Usage;
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::cli::{self, Ended};
@@ -108,6 +109,26 @@ pub(crate) struct Run {
     turns: u32,
     /// The `result` event, the run's last.
     result: Option<Value>,
+    /// An assistant message carried an error the provider raised: the run never reached the
+    /// model, for no reason of the work's.
+    refused: bool,
+}
+
+/// The errors an assistant message names, as the Agent SDK types `SDKAssistantMessageError`,
+/// that are the provider's: the key, its account or credit, the provider's limit or an outage.
+/// Any other, such as `invalid_request` or `max_output_tokens`, does not parse, and the run
+/// fails as any other.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Refused {
+    AuthenticationFailed,
+    OauthOrgNotAllowed,
+    AccountOnHold,
+    BillingError,
+    RateLimit,
+    Overloaded,
+    ServerError,
+    CloudCredentialError,
 }
 
 impl Run {
@@ -115,6 +136,7 @@ impl Run {
         match event["type"].as_str() {
             Some("assistant") => {
                 self.turns += 1;
+                self.refused |= Refused::deserialize(&event["error"]).is_ok();
                 if self.turns > max_turns {
                     bail!("Claude went over {max_turns} turns");
                 }
@@ -136,7 +158,7 @@ impl Run {
                     .unwrap_or_default()
                     .to_owned(),
             ),
-            outcome: outcome(ended, result),
+            outcome: outcome(ended, result, self.refused),
         }
     }
 }
@@ -163,21 +185,25 @@ fn cost_usd(result: &Value) -> Option<f64> {
     })
 }
 
-/// How the run ended, from the CLI's `result` event.
-fn outcome(ended: Ended, result: Option<&Value>) -> Outcome {
+/// How the run ended, from the CLI's `result` event, and whether the provider `refused` it.
+fn outcome(ended: Ended, result: Option<&Value>, refused: bool) -> Outcome {
     let (status, stderr) = match ended {
         Ended::Stopped(why) => return Outcome::Failed(why),
         Ended::TimedOut(why) => return Outcome::TimedOut(why),
         Ended::Exited(status, stderr) => (status, stderr),
     };
+    let failed = match refused {
+        true => Outcome::Unavailable,
+        false => Outcome::Failed,
+    };
     let Some(result) = result else {
-        return Outcome::Failed(format!(
+        return failed(format!(
             "claude exited ({status}) with no result: {}",
             stderr.trim()
         ));
     };
     if result["is_error"].as_bool() == Some(true) {
-        return Outcome::Failed(format!(
+        return failed(format!(
             "claude: {}",
             result["result"]
                 .as_str()
@@ -248,32 +274,60 @@ mod tests {
     fn every_ending_is_an_outcome() {
         let result = |text: &str, is_error: bool| serde_json::json!({ "type": "result", "result": text, "is_error": is_error });
         assert_eq!(
-            outcome(exited(), Some(&result("Done.", false))),
+            outcome(exited(), Some(&result("Done.", false)), false),
             Outcome::Resolved
         );
         assert_eq!(
             outcome(
                 exited(),
-                Some(&result("MERGEPATROL_GIVE_UP: a flaky test", false))
+                Some(&result("MERGEPATROL_GIVE_UP: a flaky test", false)),
+                false
             ),
             Outcome::GaveUp("a flaky test".into())
         );
         assert_eq!(
-            outcome(exited(), Some(&result("overloaded", true))),
+            outcome(exited(), Some(&result("overloaded", true)), false),
             Outcome::Failed("claude: overloaded".into())
         );
-        assert!(matches!(outcome(exited(), None), Outcome::Failed(_)));
+        assert!(matches!(outcome(exited(), None, false), Outcome::Failed(_)));
         assert_eq!(
-            outcome(Ended::Stopped("Claude went over 3 turns".into()), None),
+            outcome(
+                Ended::Stopped("Claude went over 3 turns".into()),
+                None,
+                false
+            ),
             Outcome::Failed("Claude went over 3 turns".into())
         );
         assert_eq!(
             outcome(
                 Ended::TimedOut("claude did not finish in 900s".into()),
-                None
+                None,
+                false
             ),
             Outcome::TimedOut("claude did not finish in 900s".into())
         );
+    }
+
+    #[test]
+    fn a_run_the_provider_refused_is_unavailable_not_failed() {
+        let mut run = Run::default();
+        let refused =
+            serde_json::json!({ "type": "assistant", "error": "billing_error", "message": {} });
+        run.on(&refused, 3).unwrap();
+        let result = serde_json::json!({ "type": "result", "result": "Credit balance is too low", "is_error": true });
+        run.on(&result, 3).unwrap();
+        assert_eq!(
+            run.end(exited()).outcome,
+            Outcome::Unavailable("claude: Credit balance is too low".into())
+        );
+
+        // An error that is the request's, not the provider's, fails the run.
+        let mut run = Run::default();
+        let invalid =
+            serde_json::json!({ "type": "assistant", "error": "invalid_request", "message": {} });
+        run.on(&invalid, 3).unwrap();
+        run.on(&result, 3).unwrap();
+        assert!(matches!(run.end(exited()).outcome, Outcome::Failed(_)));
     }
 
     /// A `result` event's `modelUsage` entry, as Claude Code 2 writes it.
