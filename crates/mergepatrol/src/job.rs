@@ -15,13 +15,13 @@ use mergepatrol_core::{
     Panel, RESOLVED_BY, SentBack, Spend, SpendTask, UPDATED_BY, Verdict, Vote, merge_reviews,
     most_first,
 };
-use mergepatrol_executor::AgentTimedOut;
 use mergepatrol_executor::protocol::{
     ANSWER_FILE, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, RESULT_FILE, REVIEW_FILE,
     ResolverSpec, ReviewOutput, Task, Update,
 };
 use mergepatrol_executor::proxy::Api;
 use mergepatrol_executor::remote;
+use mergepatrol_executor::{AgentTimedOut, AgentUnavailable};
 use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
@@ -98,8 +98,13 @@ async fn run_to(spec: &JobSpec, out: &Path) -> Result<()> {
         Err(e) if AgentTimedOut::caused(&e) => JobOutcome::TimedOut {
             reason: format!("{e:#}"),
         },
-        Err(e) => JobOutcome::Failed {
-            reason: format!("{e:#}"),
+        Err(e) => match AgentUnavailable::of(&e) {
+            Some(why) => JobOutcome::Unavailable {
+                reason: why.to_string(),
+            },
+            None => JobOutcome::Failed {
+                reason: format!("{e:#}"),
+            },
         },
     };
     let _ = tokio::fs::remove_dir_all(&repo_dir).await;
@@ -396,7 +401,9 @@ impl Job<'_> {
             let stopped = Stopped::Replay {
                 commit_message: &commit_message,
             };
-            self.resolve(&files, stopped, &transcript, events).await?;
+            self.resolve(&files, stopped, &transcript, events)
+                .await
+                .map_err(|e| after_work(e, resolved_any))?;
             resolved_any = true;
             step = git
                 .continue_resolution(dir, &format!("{RESOLVED_BY}, {}", resolver.name()))
@@ -470,6 +477,7 @@ impl Job<'_> {
             Outcome::GaveUp(reason) => bail!("the resolver gave up: {reason}"),
             Outcome::Failed(why) => bail!("the resolver failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why).into()),
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != stopped_at {
             bail!("the agent moved HEAD");
@@ -486,6 +494,15 @@ impl Job<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// A provider refusal after the job's model has already worked fails the job as any other, so it
+/// still counts: only a refusal before any work is the provider's alone.
+fn after_work(e: anyhow::Error, worked: bool) -> anyhow::Error {
+    match worked && AgentUnavailable::of(&e).is_some() {
+        true => anyhow!("the resolver failed: {e:#}"),
+        false => e,
     }
 }
 
@@ -576,6 +593,7 @@ impl Job<'_> {
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
             Outcome::Failed(why) => bail!("the agent failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why.clone()).into()),
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
         }
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
@@ -881,6 +899,7 @@ impl Job<'_> {
             &run,
         );
         match &run.outcome {
+            Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
             Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
             Outcome::GaveUp(why) => bail!("the agent gave up: {why}"),
             Outcome::Resolved if !done => bail!("the agent answered nothing"),
@@ -896,6 +915,9 @@ pub(crate) const FINDINGS_MAX: usize = 25;
 
 /// The review in the agent's answer, once it reviewed: its JSON, alone or in a code block.
 fn parse_review(outcome: &Outcome, text: &str) -> Result<ReviewOutput> {
+    if let Outcome::Unavailable(why) = outcome {
+        return Err(AgentUnavailable(why.clone()).into());
+    }
     let mut output: ReviewOutput = mergepatrol_resolver::reply_json(outcome, text)?;
     output.findings.retain(|f| !f.title.trim().is_empty());
     output.findings = most_first(std::mem::take(&mut output.findings), FINDINGS_MAX);
@@ -1229,9 +1251,10 @@ impl Job<'_> {
 fn cast(run: &Resolution) -> Vote {
     match &run.outcome {
         Outcome::Resolved => vote(&run.text),
-        Outcome::GaveUp(why) | Outcome::Failed(why) | Outcome::TimedOut(why) => {
-            abstain(why.clone())
-        }
+        Outcome::GaveUp(why)
+        | Outcome::Failed(why)
+        | Outcome::TimedOut(why)
+        | Outcome::Unavailable(why) => abstain(why.clone()),
     }
 }
 
@@ -1408,6 +1431,13 @@ mod tests {
         let gave_up = Outcome::GaveUp("no access".into());
         let why = parse_review(&gave_up, text).unwrap_err().to_string();
         assert_eq!(why, "the agent gave up: no access");
+        let refused = Outcome::Unavailable("claude: Credit balance is too low".into());
+        let first = anyhow::Error::from(AgentUnavailable("no credit".into()));
+        assert!(AgentUnavailable::of(&after_work(first, false)).is_some());
+        let later = anyhow::Error::from(AgentUnavailable("no credit".into()));
+        assert!(AgentUnavailable::of(&after_work(later, true)).is_none());
+        let why = parse_review(&refused, text).unwrap_err();
+        assert!(AgentUnavailable::of(&why).is_some(), "{why:#}");
     }
 
     #[tokio::test]

@@ -58,6 +58,8 @@ pub trait BillingStore: Send + Sync {
     /// The live subscriptions whose quantity is not their seats, at least one.
     async fn unsynced(&self) -> Result<Vec<Unsynced>>;
     async fn record_fair_use(&self, installation_id: u64, kind: FairUse, at: i64) -> Result<()>;
+    /// Takes back one of `kind` the workspace recorded at `at`.
+    async fn unrecord_fair_use(&self, installation_id: u64, kind: FairUse, at: i64) -> Result<()>;
     /// How many of `kind` the workspace recorded since `since`.
     async fn fair_use_since(&self, installation_id: u64, kind: FairUse, since: i64) -> Result<u64>;
     async fn prune_fair_use(&self, before: i64) -> Result<u64>;
@@ -176,6 +178,36 @@ impl BillingStore for PgStore {
         Ok(())
     }
 
+    async fn unrecord_fair_use(&self, installation_id: u64, kind: FairUse, at: i64) -> Result<()> {
+        // Each refund takes the row no other holds. One that finds every matching row held by a
+        // refund in flight asks again, so each refused job takes back its own count.
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM fair_use WHERE ctid = (SELECT ctid FROM fair_use \
+                 WHERE installation_id = $1 AND kind = $2 AND at = $3 \
+                 LIMIT 1 FOR UPDATE SKIP LOCKED)",
+            )
+            .bind(installation_id as i64)
+            .bind(kind.as_str())
+            .bind(at)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM fair_use WHERE installation_id = $1 AND kind = $2 AND at = $3",
+            )
+            .bind(installation_id as i64)
+            .bind(kind.as_str())
+            .bind(at)
+            .fetch_one(&self.pool)
+            .await?;
+            if deleted == 1 || left == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
     async fn fair_use_since(&self, installation_id: u64, kind: FairUse, since: i64) -> Result<u64> {
         let n: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM fair_use WHERE installation_id = $1 AND kind = $2 AND at >= $3",
@@ -277,6 +309,8 @@ mod tests {
             store.record_fair_use(1, FairUse::Pr, at).await.unwrap();
         }
         store.record_fair_use(1, FairUse::Job, 30).await.unwrap();
+        store.record_fair_use(1, FairUse::Job, 30).await.unwrap();
+        store.unrecord_fair_use(1, FairUse::Job, 30).await.unwrap();
         store.record_fair_use(2, FairUse::Pr, 30).await.unwrap();
         assert_eq!(store.fair_use_since(1, FairUse::Pr, 20).await.unwrap(), 2);
         assert_eq!(store.fair_use_since(1, FairUse::Job, 0).await.unwrap(), 1);

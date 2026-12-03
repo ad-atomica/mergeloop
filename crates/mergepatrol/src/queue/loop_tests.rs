@@ -811,6 +811,8 @@ struct Scripted {
     store: Arc<Mem>,
     rebases: Mutex<u32>,
     fail: Option<String>,
+    /// The model provider will not run the rebase's agent.
+    unavailable: Option<String>,
     fixes: Mutex<Vec<Vec<String>>>,
     fix_works: bool,
     fix_fails: Option<String>,
@@ -832,6 +834,7 @@ impl Scripted {
             store: store.clone(),
             rebases: Mutex::new(0),
             fail: None,
+            unavailable: None,
             fixes: Mutex::new(Vec::new()),
             fix_works: true,
             fix_fails: None,
@@ -875,6 +878,9 @@ impl Sandbox for Scripted {
         };
         if let Some(reason) = &self.fail {
             return Ok(Event::RebaseFailed(reason.clone()));
+        }
+        if let Some(why) = &self.unavailable {
+            return Err(AgentUnavailable(why.clone()).into());
         }
         if self.conflicts_on.contains(&unit.number) {
             return Ok(match conflicts {
@@ -4065,6 +4071,30 @@ async fn a_pr_whose_job_keeps_failing_is_ejected() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_provider_out_of_credit_is_not_the_prs_fault() {
+    let mut run = Run::new(Fake::new(|s| s.add_pr(1)));
+    run.rebase.unavailable = Some("claude: Credit balance is too low".into());
+    let Err(err) = run.try_tick().await else {
+        panic!("the tick passed with no credit");
+    };
+    assert!(AgentUnavailable::of(&err).is_some(), "{err:#}");
+    assert_eq!(run.lane(), [(1, "Active".into())]);
+    assert_eq!(run.labels(1), [TRIGGER]);
+
+    tokio::time::advance(JOB_ERRORS_FOR).await;
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(
+        run.kinds(1),
+        ["enqueued", "rebasing", "rebasing", "ejected"]
+    );
+    let [why] = &messages(&run, 1, "ejected")[..] else {
+        panic!("one ejection");
+    };
+    assert!(why.contains("Credit balance is too low"), "{why}");
+    assert!(why.contains("Nothing in the PR is at fault"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_history_keeps_each_pr_that_leaves_the_queue() {
     let mut run = Run::new(Fake::new(|s| (1..=3).for_each(|n| s.add_pr(n))));
     run.tick().await;
@@ -5277,6 +5307,12 @@ impl BillingStore for Plans {
     }
     async fn record_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
         self.fair_use.lock().unwrap().push((kind, at));
+        Ok(())
+    }
+    async fn unrecord_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
+        let mut rows = self.fair_use.lock().unwrap();
+        let i = rows.iter().position(|r| *r == (kind, at)).unwrap();
+        rows.remove(i);
         Ok(())
     }
     async fn fair_use_since(&self, _: u64, kind: FairUse, since: i64) -> Result<u64> {

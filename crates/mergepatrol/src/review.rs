@@ -24,7 +24,7 @@ use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{Alive, Commits, Ctx, app_credentials, job_spec, record, unix_now};
+use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -443,13 +443,17 @@ async fn run_job(
     let out = ctx.config.data_dir.join("jobs").join(job_id);
     let _ = tokio::fs::remove_dir_all(&out).await;
     let job = async {
-        if let Some(b) = &ctx.billing {
-            let private = GitHub::snapshot(gh, &key.repo, &settings.labels())
-                .await?
-                .private;
-            b.job(key.installation_id, private, unix_now()).await?;
-        }
-        ctx.executor.run(job_id, spec, &out).await
+        let private = match ctx.billing {
+            Some(_) => {
+                GitHub::snapshot(gh, &key.repo, &settings.labels())
+                    .await?
+                    .private
+            }
+            // Read only to count the job, and nothing counts it.
+            None => false,
+        };
+        let ran = ctx.executor.run(job_id, spec, &out);
+        counted(ctx, key.installation_id, private, ran).await
     };
     let result = ctx
         .jobs
@@ -458,7 +462,10 @@ async fn run_job(
     for e in &result.events {
         record(ctx, key, number, &e.kind, &e.message).await?;
     }
-    if let JobOutcome::Failed { reason } | JobOutcome::TimedOut { reason } = result.outcome {
+    if let JobOutcome::Failed { reason }
+    | JobOutcome::TimedOut { reason }
+    | JobOutcome::Unavailable { reason } = result.outcome
+    {
         bail!("{reason}");
     }
     Ok(out)
