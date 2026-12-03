@@ -401,14 +401,19 @@ impl CheckListing {
         if counted.iter().any(|r| r.status != "completed") {
             return true;
         }
+        let reported_by =
+            |w: &ListedWorkflowRun| w.suite.is_some() && counted.iter().any(|r| r.suite == w.suite);
         let reporting: Vec<u64> = self
             .workflow_runs
             .iter()
-            .filter(|w| w.suite.is_some() && counted.iter().any(|r| r.suite == w.suite))
+            .filter(|w| reported_by(w))
             .map(|w| w.workflow_id)
             .collect();
+        // The run that reported a check is not a second run of it: a sibling job still going in
+        // that run cannot replace the check's result.
         self.workflow_runs.iter().any(|w| {
-            unfinished_status(&w.status) && (names.is_empty() || reporting.contains(&w.workflow_id))
+            unfinished_status(&w.status)
+                && (names.is_empty() || (reporting.contains(&w.workflow_id) && !reported_by(w)))
         })
     }
 
@@ -1112,5 +1117,28 @@ mod tests {
         // A second run of workflow 7 is queued, with no check runs yet.
         listing.workflow_runs.push(run(7, "queued", 2));
         assert!(listing.rerunning(&ci));
+    }
+
+    #[test]
+    fn a_sibling_job_still_running_is_not_a_second_run_of_the_check() {
+        let listing = CheckListing {
+            check_runs: vec![ListedCheckRun {
+                id: 0,
+                name: "ci".into(),
+                status: "completed".into(),
+                conclusion: Some("success".into()),
+                suite: Some(1),
+            }],
+            workflow_runs: vec![ListedWorkflowRun {
+                id: 0,
+                workflow_id: 7,
+                event: "pull_request".into(),
+                status: "in_progress".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(1),
+            }],
+        };
+        assert!(!listing.rerunning(&["ci".to_owned()]));
     }
 }
