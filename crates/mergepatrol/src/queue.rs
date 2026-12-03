@@ -3738,7 +3738,10 @@ async fn run_job(
                 }
                 // Before a publish, the heads the PRs had.
                 let judged = match heads.is_empty() {
-                    true => head_shas(&now),
+                    true => now
+                        .branch_heads(gh, repo)
+                        .await
+                        .unwrap_or_else(|_| head_shas(&now)),
                     false => heads,
                 };
                 return Ok(Outcome::Ejected(r, judged));
