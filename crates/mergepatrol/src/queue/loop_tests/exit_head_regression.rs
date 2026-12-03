@@ -18,6 +18,7 @@ impl Sandbox for FailingRebase<'_> {
         if unit.top().head_ref_oid == "author-push" {
             return Ok(Event::RebaseFailed(
                 "conflict on the author's new head".into(),
+                self.scripted.gh.fetched(unit),
             ));
         }
         self.scripted.rebase(at, unit, conflicts).await

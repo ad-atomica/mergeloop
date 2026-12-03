@@ -6,10 +6,13 @@ struct InitialRebaseFailure<'a>(&'a Fake);
 
 #[async_trait]
 impl Sandbox for InitialRebaseFailure<'_> {
-    async fn rebase(&self, _: LaneRead<'_>, _: &Unit, _: Conflicts) -> Result<Event> {
+    async fn rebase(&self, _: LaneRead<'_>, unit: &Unit, _: Conflicts) -> Result<Event> {
         // The production sandbox fetches the branch before attempting the rebase.
         assert_eq!(self.0.with(|s| s.head(1)), "author-push");
-        Ok(Event::RebaseFailed("conflict on author-push".into()))
+        Ok(Event::RebaseFailed(
+            "conflict on author-push".into(),
+            self.0.fetched(unit),
+        ))
     }
 
     async fn fix(

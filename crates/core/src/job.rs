@@ -186,7 +186,8 @@ pub enum Event {
         head: String,
         base: String,
     },
-    RebaseFailed(String),
+    /// The rebase failed for the reason, on the layers' branch heads the sandbox fetched.
+    RebaseFailed(String, Vec<String>),
     /// It conflicts with the trunk, and the lane left that for off the lane.
     RebaseConflict,
     ChecksPassed,
@@ -278,7 +279,9 @@ impl Job {
         use Event as E;
         match (&self.phase, event) {
             (P::Rebasing, E::Rebased { head, base }) => self.with(P::AwaitingChecks { head, base }),
-            (P::Rebasing, E::RebaseFailed(r)) => Transition::Ejected(EjectReason::RebaseFailed(r)),
+            (P::Rebasing, E::RebaseFailed(r, _)) => {
+                Transition::Ejected(EjectReason::RebaseFailed(r))
+            }
             (P::Rebasing, E::RebaseConflict) => Transition::Held(Hold::PrepRebasing),
 
             (P::AwaitingChecks { head, base }, E::ChecksPassed) => {

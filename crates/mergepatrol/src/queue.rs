@@ -3450,6 +3450,10 @@ async fn run_job(
                         .conflicted(key, unit.number, &now.top().head_ref_oid);
                 }
                 published_at = Instant::now();
+                // What the rebase judged, before any publish: not the refs as they are now.
+                if let Event::RebaseFailed(_, fetched) = &event {
+                    heads.clone_from(fetched);
+                }
                 if let Event::Rebased { head, .. } = &event {
                     if now.fork() {
                         lane.accept(unit.number, head);
@@ -3736,15 +3740,7 @@ async fn run_job(
                             .await?;
                     }
                 }
-                // Before a publish, the heads the PRs had.
-                let judged = match heads.is_empty() {
-                    true => now
-                        .branch_heads(gh, repo)
-                        .await
-                        .unwrap_or_else(|_| head_shas(&now)),
-                    false => heads,
-                };
-                return Ok(Outcome::Ejected(r, judged));
+                return Ok(Outcome::Ejected(r, heads));
             }
             Transition::Held(r) => return Ok(Outcome::Held(r)),
         };
@@ -3854,7 +3850,7 @@ impl JobSandbox<'_> {
             .await?;
         Ok(match restacked {
             Event::Rebased { head, .. } => Event::Fixed { head },
-            Event::RebaseFailed(r) => Event::FixFailed(format!("restacking after it: {r}")),
+            Event::RebaseFailed(r, _) => Event::FixFailed(format!("restacking after it: {r}")),
             event => event,
         })
     }
@@ -4383,14 +4379,15 @@ impl JobSandbox<'_> {
                 return Ok(Event::RebaseConflict);
             }
             let failed = rebased.len();
-            return Ok(Event::RebaseFailed(match (unit.stacked, unit.fork()) {
+            let why = match (unit.stacked, unit.fork()) {
                 (true, _) => format!("#{}: {e:#}", unit.layers[failed].number),
                 (false, true) => format!(
                     "{e:#}. MergeLoop runs no agent on a PR from a fork, so rebase it onto `{}` yourself",
                     key.trunk
                 ),
                 (false, false) => format!("{e:#}"),
-            }));
+            };
+            return Ok(Event::RebaseFailed(why, fetched.heads));
         }
         if unit.fork() {
             let pr = unit.top();

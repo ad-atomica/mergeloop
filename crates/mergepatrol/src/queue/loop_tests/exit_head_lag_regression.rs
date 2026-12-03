@@ -16,7 +16,10 @@ impl Sandbox for FailingWithLag<'_> {
         }
         // The real sandbox fetches branch refs, which already show the author's push.
         if self.scripted.gh.with(|s| s.head(1)) == "author-push" {
-            return Ok(Event::RebaseFailed("conflict on author-push".into()));
+            return Ok(Event::RebaseFailed(
+                "conflict on author-push".into(),
+                self.scripted.gh.fetched(unit),
+            ));
         }
         self.scripted.rebase(at, unit, conflicts).await
     }

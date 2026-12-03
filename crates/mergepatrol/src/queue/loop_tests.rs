@@ -448,6 +448,11 @@ impl Fake {
         Ok(MergeOutcome::Merged { sha: trunk })
     }
 
+    /// The branch heads a sandbox fetches for `unit`, bottom to top.
+    fn fetched(&self, unit: &Unit) -> Vec<String> {
+        self.with(|s| unit.layers.iter().map(|l| s.head(l.number)).collect())
+    }
+
     fn with<T>(&self, f: impl FnOnce(&State) -> T) -> T {
         f(&self.state.lock().unwrap())
     }
@@ -971,11 +976,14 @@ impl Sandbox for Scripted {
             *n
         };
         if let Some(reason) = &self.fail {
-            return Ok(Event::RebaseFailed(reason.clone()));
+            return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
         }
         if self.conflicts_on.contains(&unit.number) {
             return Ok(match conflicts {
-                Conflicts::Resolve => Event::RebaseFailed("the agent could not resolve it".into()),
+                Conflicts::Resolve => Event::RebaseFailed(
+                    "the agent could not resolve it".into(),
+                    self.gh.fetched(unit),
+                ),
                 Conflicts::Leave => Event::RebaseConflict,
             });
         }
@@ -6428,3 +6436,4 @@ async fn a_webhook_before_github_shows_the_push_stops_the_job_on_a_later_tick() 
 mod exit_head_lag_regression;
 mod exit_head_regression;
 mod initial_rebase_exit_head_regression;
+mod push_during_initial_rebase_regression;
