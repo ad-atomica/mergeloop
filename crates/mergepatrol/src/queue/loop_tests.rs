@@ -643,12 +643,24 @@ impl GitHub for Fake {
                 id: 1,
                 workflow_id: 1,
                 event: "pull_request".into(),
-                status: if running { "in_progress" } else { "completed" }.into(),
+                status: "completed".into(),
                 conclusion: None,
                 created_at: String::new(),
                 suite: Some(1),
             }],
         };
+        if running {
+            // A second run of the same workflow, started again over the first's results.
+            workflow_runs.push(ListedWorkflowRun {
+                id: 3,
+                workflow_id: 1,
+                event: "pull_request".into(),
+                status: "queued".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(3),
+            });
+        }
         if s.other_workflows.iter().any(|h| h == sha) {
             workflow_runs.push(ListedWorkflowRun {
                 id: 2,
@@ -6413,3 +6425,4 @@ async fn a_webhook_before_github_shows_the_push_stops_the_job_on_a_later_tick() 
     assert!(waited >= Duration::from_secs(60), "{waited:?}");
     assert!(waited <= Duration::from_secs(70), "{waited:?}");
 }
+mod exit_head_regression;

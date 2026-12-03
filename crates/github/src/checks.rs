@@ -393,27 +393,52 @@ impl CheckListing {
     /// unfinished workflow run of a workflow whose check runs report one, as a second run of a
     /// workflow replaces the first's results. A run of another workflow cannot.
     pub fn rerunning(&self, names: &[String]) -> bool {
+        let named = |r: &&ListedCheckRun| names.is_empty() || names.contains(&r.name);
+        // A later run of a workflow replaces an earlier one, whose check runs no longer count.
+        let newest = |w: &ListedWorkflowRun| {
+            self.workflow_runs
+                .iter()
+                .all(|o| o.workflow_id != w.workflow_id || o.id <= w.id)
+        };
+        let replaced = |suite: Option<u64>| {
+            suite.is_some()
+                && self
+                    .workflow_runs
+                    .iter()
+                    .any(|w| w.suite == suite && !newest(w))
+        };
         let counted: Vec<&ListedCheckRun> = self
             .check_runs
             .iter()
-            .filter(|r| names.is_empty() || names.contains(&r.name))
+            .filter(named)
+            .filter(|r| !replaced(r.suite))
             .collect();
         if counted.iter().any(|r| r.status != "completed") {
             return true;
         }
-        let reported_by =
-            |w: &ListedWorkflowRun| w.suite.is_some() && counted.iter().any(|r| r.suite == w.suite);
         let reporting: Vec<u64> = self
             .workflow_runs
             .iter()
-            .filter(|w| reported_by(w))
+            .filter(|w| {
+                w.suite.is_some()
+                    && self
+                        .check_runs
+                        .iter()
+                        .filter(named)
+                        .any(|r| r.suite == w.suite)
+            })
             .map(|w| w.workflow_id)
             .collect();
-        // The run that reported a check is not a second run of it: a sibling job still going in
-        // that run cannot replace the check's result.
         self.workflow_runs.iter().any(|w| {
+            // A run still going whose jobs reported the check is a sibling job at work. A run that
+            // has not started again, over a check it already reported, is a rerun.
+            let sibling = w.status == "in_progress"
+                && w.suite.is_some()
+                && counted.iter().any(|r| r.suite == w.suite);
             unfinished_status(&w.status)
-                && (names.is_empty() || (reporting.contains(&w.workflow_id) && !reported_by(w)))
+                && newest(w)
+                && !sibling
+                && (names.is_empty() || reporting.contains(&w.workflow_id))
         })
     }
 
