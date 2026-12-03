@@ -6425,4 +6425,5 @@ async fn a_webhook_before_github_shows_the_push_stops_the_job_on_a_later_tick() 
     assert!(waited >= Duration::from_secs(60), "{waited:?}");
     assert!(waited <= Duration::from_secs(70), "{waited:?}");
 }
+mod exit_head_lag_regression;
 mod exit_head_regression;

@@ -1297,8 +1297,8 @@ async fn tick_lane(
         Err(e) => {
             // The job may have published since the tick read the unit: the ejection records the
             // heads as GitHub has them, and the tick's own when it cannot be read.
-            let heads = match unit.refreshed(gh, repo).await {
-                Ok(now) => head_shas(&now),
+            let heads = match unit.branch_heads(gh, repo).await {
+                Ok(heads) => heads,
                 Err(_) => head_shas(&unit),
             };
             Outcome::Ejected(EjectReason::RebaseFailed(format!("{e:#}")), heads)
@@ -3470,7 +3470,7 @@ async fn run_job(
                     let why = "the PR branch was pushed to";
                     record_all(ctx, key, &prs, "head-moved", why).await?;
                     // The rebase that follows judges the author's head, not the one published.
-                    heads.clear();
+                    heads = now.branch_heads(gh, repo).await?;
                     Event::HeadMoved
                 } else if trunk != *base {
                     let why = "the trunk moved outside the queue";
