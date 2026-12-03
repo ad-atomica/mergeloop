@@ -24,7 +24,7 @@ use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{Alive, Commits, Ctx, app_credentials, count_job, job_spec, record};
+use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -443,14 +443,17 @@ async fn run_job(
     let out = ctx.config.data_dir.join("jobs").join(job_id);
     let _ = tokio::fs::remove_dir_all(&out).await;
     let job = async {
-        let ran = ctx.executor.run(job_id, spec, &out).await;
-        if ctx.billing.is_some() {
-            let private = GitHub::snapshot(gh, &key.repo, &settings.labels())
-                .await?
-                .private;
-            count_job(ctx, key.installation_id, private, &ran).await?;
-        }
-        ran
+        let private = match ctx.billing {
+            Some(_) => {
+                GitHub::snapshot(gh, &key.repo, &settings.labels())
+                    .await?
+                    .private
+            }
+            // Read only to count the job, and nothing counts it.
+            None => false,
+        };
+        let ran = ctx.executor.run(job_id, spec, &out);
+        counted(ctx, key.installation_id, private, ran).await
     };
     let result = ctx
         .jobs

@@ -150,7 +150,7 @@ impl std::fmt::Display for EjectReason {
             Self::Fork(r) => f.write_str(r),
             Self::AgentUnavailable(r) => write!(
                 f,
-                "the model provider would not run MergeLoop's agent ({r}), so the job never reached the branch. Nothing in the PR is at fault: queue it again once the provider key in the workspace's settings has credit and works"
+                "the model provider would not run MergeLoop's agent ({r}), so the job never reached the branch. Nothing in the PR is at fault: queue it again once the provider is back, or its key has credit and works"
             ),
         }
     }

@@ -3940,26 +3940,27 @@ async fn settle_reviews(
     Ok(())
 }
 
-/// Counts a job that `ran` toward the workspace's fair use, on a repo that is `private` or not.
-/// One whose agent the model provider would not run did no work, so it does not count: an
-/// outage or a key out of credit would otherwise use up the hour's jobs on its retries.
-pub(crate) async fn count_job(
+/// Runs `job`, counted toward the workspace's fair use from its start, on a repo that is
+/// `private` or not: jobs that start at once cannot pass the hour's limit together, and one
+/// dropped as it runs still counts. One whose agent the model provider would not run did no
+/// work, so its count is taken back: an outage or a key out of credit would otherwise use up the
+/// hour's jobs on its retries.
+pub(crate) async fn counted(
     ctx: &Ctx,
     installation_id: u64,
     private: bool,
-    ran: &Result<JobResult>,
-) -> Result<()> {
-    if let Ok(JobResult {
-        outcome: JobOutcome::Unavailable { .. },
-        ..
-    }) = ran
-    {
-        return Ok(());
+    job: impl Future<Output = Result<JobResult>>,
+) -> Result<JobResult> {
+    let Some(billing) = &ctx.billing else {
+        return job.await;
+    };
+    let at = unix_now();
+    billing.job(installation_id, private, at).await?;
+    let ran = job.await?;
+    if let JobOutcome::Unavailable { .. } = ran.outcome {
+        billing.job_not_run(installation_id, private, at).await?;
     }
-    match &ctx.billing {
-        Some(b) => b.job(installation_id, private, unix_now()).await,
-        None => Ok(()),
-    }
+    Ok(ran)
 }
 
 /// Whether a rebase job's agent resolved a conflict: what it wrote needs a review.
@@ -3989,11 +3990,12 @@ impl JobSandbox<'_> {
         let ctx = self.ctx;
         let _ = tokio::fs::remove_dir_all(out).await;
         record(ctx, key, number, "job", job_id).await?;
-        let job = async {
-            let ran = ctx.executor.run(job_id, spec, out).await;
-            count_job(ctx, key.installation_id, private, &ran).await?;
-            ran.context("the job failed")
-        };
+        let job = counted(ctx, key.installation_id, private, async {
+            ctx.executor
+                .run(job_id, spec, out)
+                .await
+                .context("the job failed")
+        });
         let head = (spec.head_ref.as_str(), spec.head_sha.as_str());
         let result = ctx.jobs.run(self.gh, key, number, head, job).await?;
         for e in &result.events {

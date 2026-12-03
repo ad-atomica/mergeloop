@@ -5309,6 +5309,12 @@ impl BillingStore for Plans {
         self.fair_use.lock().unwrap().push((kind, at));
         Ok(())
     }
+    async fn unrecord_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
+        let mut rows = self.fair_use.lock().unwrap();
+        let i = rows.iter().position(|r| *r == (kind, at)).unwrap();
+        rows.remove(i);
+        Ok(())
+    }
     async fn fair_use_since(&self, _: u64, kind: FairUse, since: i64) -> Result<u64> {
         let rows = self.fair_use.lock().unwrap();
         Ok(rows

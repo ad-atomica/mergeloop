@@ -109,8 +109,8 @@ pub(crate) struct Run {
     turns: u32,
     /// The `result` event, the run's last.
     result: Option<Value>,
-    /// An assistant message carried an error the provider raised: the run never reached the
-    /// model, for no reason of the work's.
+    /// The last assistant message carried an error the provider raised: the run ended without
+    /// reaching the model, for no reason of the work's. One the CLI got past does not count.
     refused: bool,
 }
 
@@ -136,7 +136,7 @@ impl Run {
         match event["type"].as_str() {
             Some("assistant") => {
                 self.turns += 1;
-                self.refused |= Refused::deserialize(&event["error"]).is_ok();
+                self.refused = Refused::deserialize(&event["error"]).is_ok();
                 if self.turns > max_turns {
                     bail!("Claude went over {max_turns} turns");
                 }
@@ -326,6 +326,14 @@ mod tests {
         let invalid =
             serde_json::json!({ "type": "assistant", "error": "invalid_request", "message": {} });
         run.on(&invalid, 3).unwrap();
+        run.on(&result, 3).unwrap();
+        assert!(matches!(run.end(exited()).outcome, Outcome::Failed(_)));
+
+        // A refusal the CLI got past says nothing of how the run ended.
+        let mut run = Run::default();
+        run.on(&refused, 3).unwrap();
+        let answered = serde_json::json!({ "type": "assistant", "message": {} });
+        run.on(&answered, 3).unwrap();
         run.on(&result, 3).unwrap();
         assert!(matches!(run.end(exited()).outcome, Outcome::Failed(_)));
     }
