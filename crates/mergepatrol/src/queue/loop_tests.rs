@@ -123,6 +123,8 @@ struct State {
     queued_workflows: Vec<String>,
     /// Heads GitHub started no `pull_request` workflow run on.
     no_pr_runs: Vec<String>,
+    /// Heads with an unfinished run of another workflow, which reports no check the PR has.
+    other_workflows: Vec<String>,
     /// The required check that a second workflow run, not listed when the checks passed, starts
     /// again on the head as its merge is asked for, and how many check reads it runs for:
     /// GitHub refuses that merge.
@@ -608,7 +610,8 @@ impl GitHub for Fake {
 
     async fn workflows_running(&self, _: &RepoName, sha: &str) -> Result<bool> {
         let s = self.state.lock().unwrap();
-        Ok(s.queued_workflows.iter().any(|h| h == sha))
+        let running = s.queued_workflows.iter().chain(&s.other_workflows);
+        Ok(running.into_iter().any(|h| h == sha))
     }
 
     async fn check_listing(&self, _: &RepoName, sha: &str) -> Result<CheckListing> {
@@ -634,7 +637,7 @@ impl GitHub for Fake {
             })
             .collect();
         let running = s.queued_workflows.iter().any(|h| h == sha);
-        let workflow_runs = match s.no_pr_runs.iter().any(|h| h == sha) {
+        let mut workflow_runs = match s.no_pr_runs.iter().any(|h| h == sha) {
             true => Vec::new(),
             false => vec![ListedWorkflowRun {
                 id: 1,
@@ -646,6 +649,17 @@ impl GitHub for Fake {
                 suite: Some(1),
             }],
         };
+        if s.other_workflows.iter().any(|h| h == sha) {
+            workflow_runs.push(ListedWorkflowRun {
+                id: 2,
+                workflow_id: 2,
+                event: "push".into(),
+                status: "waiting".into(),
+                conclusion: None,
+                created_at: String::new(),
+                suite: Some(2),
+            });
+        }
         Ok(CheckListing {
             check_runs,
             workflow_runs,
@@ -3582,6 +3596,42 @@ async fn checks_that_start_again_as_the_merge_is_asked_for_are_waited_on() {
     assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
     assert!(!run.kinds(1).contains(&"ejected".to_owned()));
     assert_eq!(run.gh.with(|s| s.merge_asks), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_whose_checks_start_again_as_its_merge_is_asked_for_waits_for_them() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.required = vec!["ci".into()];
+        s.restart_on_merge = Some(("ci".into(), 3));
+    }));
+    run.drain().await;
+    // PR 1 waits in the lane for the run, rather than being ejected.
+    assert_eq!(messages(&run, 1, "held"), ["its checks are running: ci"]);
+    for _ in 0..5 {
+        run.tick().await;
+    }
+    assert_eq!(run.merged(), [2, 1]);
+    assert!(run.kinds(1).contains(&"checks-restarted".to_owned()));
+    assert!(
+        run.exits()
+            .iter()
+            .all(|(_, outcome, _)| outcome == "merged")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_run_of_another_workflow_does_not_hold_a_merge() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.required = vec!["ci".into()];
+    }));
+    // A deploy waits for an approval on the head; it reports no required check.
+    run.gh.then(|s| s.other_workflows.push(s.head(1)));
+    let start = tokio::time::Instant::now();
+    run.tick().await;
+    assert!(start.elapsed() < CHECKS_POLL, "{:?}", start.elapsed());
+    assert_eq!(run.merged(), [1]);
 }
 
 #[tokio::test(start_paused = true)]

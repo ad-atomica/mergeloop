@@ -388,12 +388,28 @@ pub struct ListedWorkflowRun {
 }
 
 impl CheckListing {
-    /// Whether a check run or a workflow run on the commit has yet to finish.
-    pub fn running(&self) -> bool {
-        self.workflow_runs
+    /// Whether a run on the commit that has yet to finish can still report one of the checks
+    /// `names`, or any check when `names` is empty: a check run of one not completed, or an
+    /// unfinished workflow run of a workflow whose check runs report one, as a second run of a
+    /// workflow replaces the first's results. A run of another workflow cannot.
+    pub fn rerunning(&self, names: &[String]) -> bool {
+        let counted: Vec<&ListedCheckRun> = self
+            .check_runs
             .iter()
-            .any(|w| unfinished_status(&w.status))
-            || self.check_runs.iter().any(|r| r.status != "completed")
+            .filter(|r| names.is_empty() || names.contains(&r.name))
+            .collect();
+        if counted.iter().any(|r| r.status != "completed") {
+            return true;
+        }
+        let reporting: Vec<u64> = self
+            .workflow_runs
+            .iter()
+            .filter(|w| w.suite.is_some() && counted.iter().any(|r| r.suite == w.suite))
+            .map(|w| w.workflow_id)
+            .collect();
+        self.workflow_runs.iter().any(|w| {
+            unfinished_status(&w.status) && (names.is_empty() || reporting.contains(&w.workflow_id))
+        })
     }
 
     /// Whether GitHub started a workflow run on the commit for a pull request event, as it does
@@ -1065,5 +1081,36 @@ mod tests {
             c.verdict(&[]),
             (CheckState::Failed, vec!["lint".to_owned()])
         );
+    }
+
+    #[test]
+    fn only_a_run_of_a_checks_own_workflow_can_report_it_again() {
+        let check = |name: &str, status: &str, suite| ListedCheckRun {
+            id: 0,
+            name: name.into(),
+            status: status.into(),
+            conclusion: None,
+            suite: Some(suite),
+        };
+        let run = |workflow_id, status: &str, suite| ListedWorkflowRun {
+            id: 0,
+            workflow_id,
+            event: "pull_request".into(),
+            status: status.into(),
+            conclusion: None,
+            created_at: String::new(),
+            suite: Some(suite),
+        };
+        let ci = vec!["ci".to_owned()];
+        // ci failed in suite 1, of workflow 7; a deploy, workflow 9, waits for an approval.
+        let mut listing = CheckListing {
+            check_runs: vec![check("ci", "completed", 1), check("deploy", "waiting", 3)],
+            workflow_runs: vec![run(7, "completed", 1), run(9, "waiting", 3)],
+        };
+        assert!(!listing.rerunning(&ci));
+        assert!(listing.rerunning(&[]));
+        // A second run of workflow 7 is queued, with no check runs yet.
+        listing.workflow_runs.push(run(7, "queued", 2));
+        assert!(listing.rerunning(&ci));
     }
 }

@@ -2945,6 +2945,14 @@ async fn merge_batch(
                 }
                 merged.push(now);
             }
+            // A second run of its workflows, not listed when the batch's checks passed: the PRs
+            // wait in the lane for it, as the batch is built again.
+            MergeOutcome::Rejected(r) if checks_running(gh, key, &head_shas(tested)).await? => {
+                lane.merging = None;
+                ctx.store.save_lane(key, lane).await?;
+                record_all(ctx, key, &tested.prs(), "checks-restarted", &r).await?;
+                return Ok(());
+            }
             MergeOutcome::Rejected(r) => {
                 let reason = Outcome::Ejected(EjectReason::MergeRejected(r), head_shas(tested));
                 return finish(ctx, settings, gh, key, lane, tested, reason).await;
@@ -2954,11 +2962,17 @@ async fn merge_batch(
     Ok(())
 }
 
-/// Whether a check run or a workflow run on one of `heads` has yet to finish, as GitHub lists
-/// them now: read past the cache, which may hold a listing from before a run started.
-async fn checks_running(gh: &dyn GitHub, repo: &RepoName, heads: &[String]) -> Result<bool> {
+/// Whether a run on one of `heads` that has yet to finish can still report a check the trunk
+/// requires, as GitHub lists them now: read past the cache, which may hold a listing from before
+/// a run started.
+async fn checks_running(gh: &dyn GitHub, key: &LaneKey, heads: &[String]) -> Result<bool> {
+    let required = gh.branch_rules(&key.repo, &key.trunk).await?.checks;
     for head in heads {
-        if gh.check_listing(repo, head).await?.running() {
+        if gh
+            .check_listing(&key.repo, head)
+            .await?
+            .rerunning(&required)
+        {
             return Ok(true);
         }
     }
@@ -3002,27 +3016,30 @@ async fn checks_verdict(
         .filter(|name| checks.skipped.contains(*name))
         .cloned()
         .collect();
-    let verdict = match checks.verdict(&required) {
+    let mut verdict = match checks.verdict(&required) {
         (CheckState::Passed, _) if none_required && published.elapsed() < NO_CHECKS_GRACE => {
             (CheckState::Pending, vec![])
         }
         (CheckState::Passed, _) if !skipped.is_empty() => (CheckState::Failed, skipped),
         v => v,
     };
-    // A workflow run on the head that has yet to finish can still change the verdict: a second
-    // run of a workflow replaces the first's results, and GitHub refuses a merge while the
-    // required checks it runs are expected.
-    let verdict = match verdict {
-        (CheckState::Passed | CheckState::Failed, names)
-            if match checks.workflows_running {
-                Some(running) => running,
-                None => gh.workflows_running(&key.repo, head).await?,
-            } =>
-        {
-            (CheckState::Pending, names)
-        }
-        v => v,
+    // A run on the head that has yet to finish can still change the verdict on the checks it
+    // reports: a second run of a workflow replaces the first's results, and GitHub refuses a
+    // merge while the required checks it runs are expected. A run of another workflow cannot.
+    let judged = match &verdict {
+        (CheckState::Failed, failed) => Some(failed.clone()),
+        (CheckState::Passed, _) => Some(required.clone()),
+        (CheckState::Pending, _) => None,
     };
+    if let Some(names) = judged {
+        let running = match checks.workflows_running {
+            Some(running) => running,
+            None => gh.workflows_running(&key.repo, head).await?,
+        };
+        if running && gh.check_listing(&key.repo, head).await?.rerunning(&names) {
+            verdict.0 = CheckState::Pending;
+        }
+    }
     let mut unreported = checks.unreported(&required);
     // A workflow run queued behind its concurrency group has no check runs yet: with no Actions
     // check run on the head, its runs were not read. Only a countdown to eject reads them.
@@ -3685,7 +3702,7 @@ async fn run_job(
                                 }
                                 // A second run of the head's workflows, not listed when its
                                 // checks passed, makes GitHub expect them again: wait for it.
-                                false if checks_running(gh, repo, &heads).await? => {
+                                false if checks_running(gh, key, &heads).await? => {
                                     record_all(ctx, key, &prs, "checks-restarted", &r).await?;
                                     ctx.wakers
                                         .wait(key.installation_id, repo, CHECKS_POLL)

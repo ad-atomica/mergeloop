@@ -127,8 +127,10 @@ pub(crate) async fn next_need(
         _ => Reader::Agent,
     };
     let deadline = Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(MAX_WAIT));
+    // The PR's head, read from GitHub once a request, when an ejection is told against it.
+    let mut head = None;
     loop {
-        let view = read(&app, id, &repo, number, after, reader).await?;
+        let view = read(&app, id, &repo, number, &mut head, after, reader).await?;
         let seen = Some(view.id.as_str()) == after;
         let settled = matches!(view.needs, NeedKind::Merged | NeedKind::Off);
         if settled || (!seen && view.needs != NeedKind::Wait) {
@@ -147,6 +149,7 @@ async fn read(
     id: u64,
     repo: &RepoName,
     number: u64,
+    head: &mut Option<Option<String>>,
     after: Option<&str>,
     reader: Reader,
 ) -> Result<NeedView, ApiError> {
@@ -161,15 +164,25 @@ async fn read(
     let judged = exit
         .filter(|e| e.outcome == "ejected" && status.queue.is_none())
         .and_then(|e| e.head.as_deref());
-    let head = match judged {
-        Some(_) => Some(
-            crate::api::installation(app, id)
-                .await?
-                .pull_head(repo, number)
-                .await?,
-        ),
-        None => None,
-    };
+    if judged.is_some() && head.is_none() {
+        // Unread, the ejection is told as the PR's need, as before its head was kept.
+        let read = crate::api::installation(app, id)
+            .await?
+            .pull_head(repo, number)
+            .await;
+        *head = Some(match read {
+            Ok(sha) => Some(sha),
+            Err(e) => {
+                tracing::warn!(%repo, pr = number, error = %format!("{e:#}"), "could not read the PR head");
+                None
+            }
+        });
+    }
+    let head = head
+        .as_ref()
+        .filter(|_| judged.is_some())
+        .cloned()
+        .flatten();
     Ok(view(
         status,
         exit,
