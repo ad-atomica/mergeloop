@@ -1245,7 +1245,7 @@ mod tests {
             store.save_lane(&key, &lane).await.unwrap();
             store.record(&key, number, "enqueued", "").await.unwrap();
             store
-                .record_exit(&key, number + 10, "merged", "abc", &summary)
+                .record_exit(&key, number + 10, "merged", "abc", None, &summary)
                 .await
                 .unwrap();
             store
@@ -2130,16 +2130,16 @@ mod tests {
         store.save_lane(&key, &lane).await.unwrap();
         let summary = PrSummary::default();
         store
-            .record_exit(&key, 8, "merged", "abc", &summary)
+            .record_exit(&key, 8, "merged", "abc", None, &summary)
             .await
             .unwrap();
         store
-            .record_exit(&key, 9, "ejected", "checks failed", &summary)
+            .record_exit(&key, 9, "ejected", "checks failed", None, &summary)
             .await
             .unwrap();
         // Ejected once, and queued again: the ejection is over.
         store
-            .record_exit(&key, 5, "ejected", "old", &summary)
+            .record_exit(&key, 5, "ejected", "old", None, &summary)
             .await
             .unwrap();
 
@@ -2278,7 +2278,14 @@ mod tests {
         // Ejected: the agent fixes it, and its next call queues it again.
         store.save_lane(&key, &Lane::default()).await.unwrap();
         store
-            .record_exit(&key, 6, "ejected", "checks failed", &PrSummary::default())
+            .record_exit(
+                &key,
+                6,
+                "ejected",
+                "checks failed",
+                None,
+                &PrSummary::default(),
+            )
             .await
             .unwrap();
         let ejected = next(format!("?after={id}")).await;

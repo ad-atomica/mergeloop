@@ -315,14 +315,134 @@ impl Installation {
             .await?;
         Ok(workflow_runs.iter().any(unfinished))
     }
+
+    /// Every check run and workflow run on `sha`, older attempts included.
+    pub async fn check_listing(&self, repo: &RepoName, sha: &str) -> Result<CheckListing> {
+        let check_runs = self
+            .all_pages(
+                &format!("/repos/{repo}/commits/{sha}/check-runs?filter=all"),
+                "check_runs",
+            )
+            .await?;
+        let workflow_runs = self
+            .all_pages(
+                &format!("/repos/{repo}/actions/runs?head_sha={sha}"),
+                "workflow_runs",
+            )
+            .await?;
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        Ok(CheckListing {
+            check_runs: check_runs
+                .iter()
+                .map(|r| ListedCheckRun {
+                    id: r["id"].as_u64().unwrap_or_default(),
+                    name: text(&r["name"]),
+                    status: text(&r["status"]),
+                    conclusion: r["conclusion"].as_str().map(str::to_owned),
+                    suite: r["check_suite"]["id"].as_u64(),
+                })
+                .collect(),
+            workflow_runs: workflow_runs
+                .iter()
+                .map(|w| ListedWorkflowRun {
+                    id: w["id"].as_u64().unwrap_or_default(),
+                    workflow_id: w["workflow_id"].as_u64().unwrap_or_default(),
+                    event: text(&w["event"]),
+                    status: text(&w["status"]),
+                    conclusion: w["conclusion"].as_str().map(str::to_owned),
+                    created_at: text(&w["created_at"]),
+                    suite: w["check_suite_id"].as_u64(),
+                })
+                .collect(),
+        })
+    }
+}
+
+/// Every check run and workflow run on one commit, as GitHub lists them: what a check-related
+/// ejection is kept with, to tell a race with a run GitHub had not listed yet from a real failure.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CheckListing {
+    pub check_runs: Vec<ListedCheckRun>,
+    pub workflow_runs: Vec<ListedWorkflowRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedCheckRun {
+    pub id: u64,
+    pub name: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub suite: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedWorkflowRun {
+    pub id: u64,
+    pub workflow_id: u64,
+    /// What started it: `pull_request`, `push` and so on.
+    pub event: String,
+    pub status: String,
+    pub conclusion: Option<String>,
+    pub created_at: String,
+    pub suite: Option<u64>,
+}
+
+impl CheckListing {
+    /// Whether a check run or a workflow run on the commit has yet to finish.
+    pub fn running(&self) -> bool {
+        self.workflow_runs
+            .iter()
+            .any(|w| unfinished_status(&w.status))
+            || self.check_runs.iter().any(|r| r.status != "completed")
+    }
+
+    /// Whether GitHub started a workflow run on the commit for a pull request event, as it does
+    /// when a PR's head moves.
+    pub fn pull_request_run(&self) -> bool {
+        self.workflow_runs
+            .iter()
+            .any(|w| matches!(w.event.as_str(), "pull_request" | "pull_request_target"))
+    }
+}
+
+impl std::fmt::Display for CheckListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ended = |status: &str, conclusion: &Option<String>| match conclusion {
+            Some(c) => format!("{status} {c}"),
+            None => status.to_owned(),
+        };
+        write!(f, "check runs:")?;
+        for r in &self.check_runs {
+            let suite = r.suite.map(|s| s.to_string()).unwrap_or_default();
+            let state = ended(&r.status, &r.conclusion);
+            write!(f, " {} ({}, suite {suite}) {state};", r.name, r.id)?;
+        }
+        write!(f, " workflow runs:")?;
+        for w in &self.workflow_runs {
+            let suite = w.suite.map(|s| s.to_string()).unwrap_or_default();
+            let state = ended(&w.status, &w.conclusion);
+            write!(
+                f,
+                " {} (workflow {}, {}, suite {suite}, created {}) {state};",
+                w.id, w.workflow_id, w.event, w.created_at
+            )?;
+        }
+        Ok(())
+    }
 }
 
 /// Whether a workflow run has yet to finish: queued, waiting for an approval or its
 /// environment, or running.
 fn unfinished(workflow_run: &Value) -> bool {
+    workflow_run["status"]
+        .as_str()
+        .is_some_and(unfinished_status)
+}
+
+fn unfinished_status(status: &str) -> bool {
     matches!(
-        workflow_run["status"].as_str(),
-        Some("queued" | "pending" | "waiting" | "requested" | "in_progress")
+        status,
+        "queued" | "pending" | "waiting" | "requested" | "in_progress"
     )
 }
 
