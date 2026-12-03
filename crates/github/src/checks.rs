@@ -260,7 +260,7 @@ impl Installation {
 }
 
 impl Installation {
-    /// The newest check run of each name on `sha`, across every check suite, as GitHub's
+    /// The latest check run of each name on `sha`, across every check suite, as GitHub's
     /// required status checks read them: a later run of a workflow that does not report a name,
     /// as when it skips the job and a skipped job reports under its `name:` expression's text,
     /// leaves the earlier run's check of that name standing. And the workflow runs on `sha`,
@@ -281,8 +281,17 @@ impl Installation {
             let Some(name) = run["name"].as_str() else {
                 continue;
             };
-            let id = |r: &Value| r["id"].as_u64().unwrap_or(0);
-            if newest.get(name).is_none_or(|kept| id(run) >= id(kept)) {
+            // GitHub's `latest` orders by `completed_at`; one still running is newer than any
+            // that finished. Ties go to the one created last.
+            let age = |r: &Value| {
+                let done = r["completed_at"].as_str();
+                (
+                    done.is_none(),
+                    done.unwrap_or_default().to_owned(),
+                    r["id"].as_u64(),
+                )
+            };
+            if newest.get(name).is_none_or(|kept| age(run) >= age(kept)) {
                 newest.insert(name, run);
             }
         }
@@ -895,14 +904,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_newest_check_of_a_name_wins_across_suites() {
+    async fn the_latest_check_of_a_name_wins_across_suites() {
         // Two finished runs of one workflow: `scan` was cancelled in the first and passed in the
-        // second; `test` passed in the first and failed in the second.
+        // second; `test` failed in the second, then passed in the first, which finished last.
         let runs = r#"{"total_count":4,"check_runs":[
-            {"id":11,"name":"scan","status":"completed","conclusion":"cancelled","check_suite":{"id":10},"app":{"slug":"github-actions"}},
-            {"id":22,"name":"test","status":"completed","conclusion":"failure","check_suite":{"id":20},"app":{"slug":"github-actions"}},
-            {"id":21,"name":"scan","status":"completed","conclusion":"success","check_suite":{"id":20},"app":{"slug":"github-actions"}},
-            {"id":12,"name":"test","status":"completed","conclusion":"success","check_suite":{"id":10},"app":{"slug":"github-actions"}}]}"#;
+            {"id":11,"name":"scan","status":"completed","conclusion":"cancelled","completed_at":"2026-12-03T10:00:00Z","check_suite":{"id":10},"app":{"slug":"github-actions"}},
+            {"id":22,"name":"test","status":"completed","conclusion":"failure","completed_at":"2026-12-03T10:06:00Z","check_suite":{"id":20},"app":{"slug":"github-actions"}},
+            {"id":21,"name":"scan","status":"completed","conclusion":"success","completed_at":"2026-12-03T10:05:00Z","check_suite":{"id":20},"app":{"slug":"github-actions"}},
+            {"id":12,"name":"test","status":"completed","conclusion":"success","completed_at":"2026-12-03T10:10:00Z","check_suite":{"id":10},"app":{"slug":"github-actions"}}]}"#;
         let workflow_runs = r#"{"total_count":2,"workflow_runs":[
             {"id":1,"workflow_id":7,"check_suite_id":10,"status":"completed","run_attempt":1},
             {"id":2,"workflow_id":7,"check_suite_id":20,"status":"completed","run_attempt":1}]}"#;
@@ -915,8 +924,7 @@ mod tests {
         let repo = RepoName::parse("o/r").unwrap();
         let checks = gh.checks(&repo, "abc").await.unwrap();
         assert_eq!(checks.by_name["scan"], CheckState::Passed);
-        assert_eq!(checks.by_name["test"], CheckState::Failed);
-        assert_eq!(checks.reruns, BTreeMap::from([("test".to_owned(), 2)]));
+        assert_eq!(checks.by_name["test"], CheckState::Passed);
     }
 
     #[tokio::test]
