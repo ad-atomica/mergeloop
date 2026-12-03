@@ -401,7 +401,9 @@ impl Job<'_> {
             let stopped = Stopped::Replay {
                 commit_message: &commit_message,
             };
-            self.resolve(&files, stopped, &transcript, events).await?;
+            self.resolve(&files, stopped, &transcript, events)
+                .await
+                .map_err(|e| after_work(e, resolved_any))?;
             resolved_any = true;
             step = git
                 .continue_resolution(dir, &format!("{RESOLVED_BY}, {}", resolver.name()))
@@ -492,6 +494,15 @@ impl Job<'_> {
             }
         }
         Ok(())
+    }
+}
+
+/// A provider refusal after the job's model has already worked fails the job as any other, so it
+/// still counts: only a refusal before any work is the provider's alone.
+fn after_work(e: anyhow::Error, worked: bool) -> anyhow::Error {
+    match worked && AgentUnavailable::of(&e).is_some() {
+        true => anyhow!("the resolver failed: {e:#}"),
+        false => e,
     }
 }
 
@@ -1421,6 +1432,10 @@ mod tests {
         let why = parse_review(&gave_up, text).unwrap_err().to_string();
         assert_eq!(why, "the agent gave up: no access");
         let refused = Outcome::Unavailable("claude: Credit balance is too low".into());
+        let first = anyhow::Error::from(AgentUnavailable("no credit".into()));
+        assert!(AgentUnavailable::of(&after_work(first, false)).is_some());
+        let later = anyhow::Error::from(AgentUnavailable("no credit".into()));
+        assert!(AgentUnavailable::of(&after_work(later, true)).is_none());
         let why = parse_review(&refused, text).unwrap_err();
         assert!(AgentUnavailable::of(&why).is_some(), "{why:#}");
     }

@@ -179,16 +179,33 @@ impl BillingStore for PgStore {
     }
 
     async fn unrecord_fair_use(&self, installation_id: u64, kind: FairUse, at: i64) -> Result<()> {
-        sqlx::query(
-            "DELETE FROM fair_use WHERE ctid = (SELECT ctid FROM fair_use \
-             WHERE installation_id = $1 AND kind = $2 AND at = $3 LIMIT 1)",
-        )
-        .bind(installation_id as i64)
-        .bind(kind.as_str())
-        .bind(at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        // Each refund takes the row no other holds. One that finds every matching row held by a
+        // refund in flight asks again, so each refused job takes back its own count.
+        loop {
+            let deleted = sqlx::query(
+                "DELETE FROM fair_use WHERE ctid = (SELECT ctid FROM fair_use \
+                 WHERE installation_id = $1 AND kind = $2 AND at = $3 \
+                 LIMIT 1 FOR UPDATE SKIP LOCKED)",
+            )
+            .bind(installation_id as i64)
+            .bind(kind.as_str())
+            .bind(at)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+            let left: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM fair_use WHERE installation_id = $1 AND kind = $2 AND at = $3",
+            )
+            .bind(installation_id as i64)
+            .bind(kind.as_str())
+            .bind(at)
+            .fetch_one(&self.pool)
+            .await?;
+            if deleted == 1 || left == 0 {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     async fn fair_use_since(&self, installation_id: u64, kind: FairUse, since: i64) -> Result<u64> {
