@@ -168,13 +168,24 @@ impl Billing {
         Ok(())
     }
 
-    /// A job started, on a repo that is `private` or not.
+    /// A job started at `now`, on a repo that is `private` or not.
     pub async fn job(&self, installation_id: u64, private: bool, now: i64) -> Result<()> {
         if private {
             return Ok(());
         }
         self.store
             .record_fair_use(installation_id, FairUse::Job, now)
+            .await
+    }
+
+    /// The job that started at `at` did no work, as the model provider would not run its agent:
+    /// it no longer counts.
+    pub async fn job_not_run(&self, installation_id: u64, private: bool, at: i64) -> Result<()> {
+        if private {
+            return Ok(());
+        }
+        self.store
+            .unrecord_fair_use(installation_id, FairUse::Job, at)
             .await
     }
 

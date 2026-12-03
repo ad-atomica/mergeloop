@@ -19,11 +19,11 @@ use mergepatrol_core::{
     ReviewStatus, SpendTask, Transition, body_closing_commit_issues,
 };
 use mergepatrol_executor::protocol::{
-    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobSpec, MAX_BUNDLE_BYTES, ResolverSpec, Task,
-    Update,
+    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, MAX_BUNDLE_BYTES,
+    ResolverSpec, Task, Update,
 };
 use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_PER_JOB};
-use mergepatrol_executor::{AgentTimedOut, Executor, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
     App, AppCredentials, BranchMerge, BranchMove, CheckState, Installation, MergeOutcome,
@@ -1294,14 +1294,21 @@ async fn tick_lane(
         Err(e) if ctx.job_errors.failed(&key, number) < JOB_ERRORS_FOR => {
             return Err(e.context(format!("the job of #{number}")));
         }
+        // Still not the PR's fault, so its ejection says what was. The job may have published
+        // since the tick read the unit: the ejection records the heads as GitHub has them, and
+        // the tick's own when it cannot be read.
         Err(e) => {
-            // The job may have published since the tick read the unit: the ejection records the
-            // heads as GitHub has them, and the tick's own when it cannot be read.
             let heads = match unit.branch_heads(gh, repo).await {
                 Ok(heads) => heads,
                 Err(_) => head_shas(&unit),
             };
-            Outcome::Ejected(EjectReason::RebaseFailed(format!("{e:#}")), heads)
+            Outcome::Ejected(
+                match AgentUnavailable::of(&e) {
+                    Some(why) => EjectReason::AgentUnavailable(why.to_string()),
+                    None => EjectReason::RebaseFailed(format!("{e:#}")),
+                },
+                heads,
+            )
         }
     };
     ctx.job_errors.clear(&key, number);
@@ -4073,6 +4080,29 @@ async fn settle_reviews(
     Ok(())
 }
 
+/// Runs `job`, counted toward the workspace's fair use from its start, on a repo that is
+/// `private` or not: jobs that start at once cannot pass the hour's limit together, and one
+/// dropped as it runs still counts. One whose agent the model provider would not run did no
+/// work, so its count is taken back: an outage or a key out of credit would otherwise use up the
+/// hour's jobs on its retries.
+pub(crate) async fn counted(
+    ctx: &Ctx,
+    installation_id: u64,
+    private: bool,
+    job: impl Future<Output = Result<JobResult>>,
+) -> Result<JobResult> {
+    let Some(billing) = &ctx.billing else {
+        return job.await;
+    };
+    let at = unix_now();
+    billing.job(installation_id, private, at).await?;
+    let ran = job.await?;
+    if let JobOutcome::Unavailable { .. } = ran.outcome {
+        billing.job_not_run(installation_id, private, at).await?;
+    }
+    Ok(ran)
+}
+
 /// Whether a rebase job's agent resolved a conflict: what it wrote needs a review.
 fn agent_resolved(events: &[JobEvent]) -> bool {
     let resolved = SpendTask::Rebase.event_kind(true);
@@ -4100,15 +4130,12 @@ impl JobSandbox<'_> {
         let ctx = self.ctx;
         let _ = tokio::fs::remove_dir_all(out).await;
         record(ctx, key, number, "job", job_id).await?;
-        let job = async {
-            if let Some(b) = &ctx.billing {
-                b.job(key.installation_id, private, unix_now()).await?;
-            }
+        let job = counted(ctx, key.installation_id, private, async {
             ctx.executor
                 .run(job_id, spec, out)
                 .await
                 .context("the job failed")
-        };
+        });
         let head = (spec.head_ref.as_str(), spec.head_sha.as_str());
         let result = ctx.jobs.run(self.gh, key, number, head, job).await?;
         for e in &result.events {
@@ -4118,6 +4145,7 @@ impl JobSandbox<'_> {
             JobOutcome::Done => {}
             JobOutcome::Failed { reason } => bail!("{reason}"),
             JobOutcome::TimedOut { reason } => return Err(AgentTimedOut(reason).into()),
+            JobOutcome::Unavailable { reason } => return Err(AgentUnavailable(reason).into()),
         }
         Ok(result.events)
     }
@@ -4221,7 +4249,9 @@ impl JobSandbox<'_> {
             Ok(Err(event)) => event,
             Err(e) if Outdated::caused(&e) => Event::HeadMoved,
             // Not the PR's failure: the caller runs it again.
-            Err(e) if AgentTimedOut::caused(&e) => return Err(e),
+            Err(e) if AgentTimedOut::caused(&e) || AgentUnavailable::of(&e).is_some() => {
+                return Err(e);
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 match proposed_title(&reason, may_retitle) {
@@ -4369,7 +4399,10 @@ impl JobSandbox<'_> {
         }
         if let Err(e) = result {
             // Not the PR's failure: the caller runs it again, as for any error outside the PR.
-            if TimedOut::caused(&e) || AgentTimedOut::caused(&e) {
+            if TimedOut::caused(&e)
+                || AgentTimedOut::caused(&e)
+                || AgentUnavailable::of(&e).is_some()
+            {
                 return Err(e);
             }
             if Outdated::caused(&e) {

@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use base64::Engine;
 use mergepatrol_core::{FIXED_BY, Outcome, Settled, UPDATED_BY};
 use mergepatrol_executor::protocol::{JobResult, Update};
-use mergepatrol_executor::{AgentTimedOut, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, TimedOut};
 use mergepatrol_git::cache_path;
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
@@ -81,6 +81,8 @@ struct Agent {
     times_out: Mutex<u32>,
     /// How many of the next jobs end with their agent out of time.
     agent_times_out: Mutex<u32>,
+    /// How many of the next jobs the model provider will not run.
+    unavailable: Mutex<u32>,
     tasks: Mutex<Vec<Task>>,
     /// How each rebase job was asked to update its branch.
     updates: Mutex<Vec<Update>>,
@@ -195,6 +197,20 @@ impl Executor for Agent {
             return Ok(JobResult {
                 outcome: JobOutcome::TimedOut {
                     reason: "claude did not finish in 900s".into(),
+                },
+                events: Vec::new(),
+            });
+        }
+        let unavailable = {
+            let mut left = self.unavailable.lock().unwrap();
+            let unavailable = *left > 0;
+            *left = left.saturating_sub(1);
+            unavailable
+        };
+        if unavailable {
+            return Ok(JobResult {
+                outcome: JobOutcome::Unavailable {
+                    reason: "claude: Credit balance is too low".into(),
                 },
                 events: Vec::new(),
             });
@@ -599,6 +615,7 @@ impl World {
             fails: Default::default(),
             times_out: Default::default(),
             agent_times_out: Default::default(),
+            unavailable: Default::default(),
             tasks: Default::default(),
             updates: Default::default(),
         });
@@ -1064,6 +1081,50 @@ async fn a_rebase_whose_agent_runs_out_of_time_runs_again_not_ejected() {
     );
     assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
     assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
+}
+
+#[tokio::test]
+async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
+    let mut world = World::one_pr("feature.txt", "other.txt").await;
+    world.gh.with_mut(|s| {
+        s.prs.get_mut(&1).unwrap().conflicting = true;
+        s.repo_merge_methods = Some(vec!["rebase".into()]);
+    });
+    let plans = Arc::new(Plans::default());
+    let stripe = StripeConfig {
+        secret_key: String::new(),
+        webhook_secret: String::new(),
+        price: String::new(),
+    };
+    let billing = Billing::new(plans.clone(), stripe, "https://mergeloop.test");
+    Arc::get_mut(&mut world.ctx).unwrap().billing = Some(Arc::new(billing));
+    *world.agent.unavailable.lock().unwrap() = 2;
+    let _drain = world.drain().await;
+    let mut failed_ticks = 0;
+    let since = Instant::now();
+    while world.merged().is_empty() {
+        assert!(
+            since.elapsed() < SETTLES_WITHIN,
+            "stuck: {:?}",
+            world.kinds(1)
+        );
+        if let Err(e) = world.try_tick().await {
+            assert!(AgentUnavailable::of(&e).is_some(), "{e:#}");
+            failed_ticks += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(failed_ticks, 1, "the lane's job was refused, and ran again");
+    assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
+    assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
+    let counted = plans
+        .fair_use
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(f, _)| *f == FairUse::Job)
+        .count();
+    assert_eq!(counted, 1, "only the job the provider ran is counted");
 }
 
 #[tokio::test]

@@ -207,17 +207,21 @@ impl Installation {
 
         let (runs, workflow_runs) = self.check_runs(repo, sha).await?;
         checks.workflows_running = workflow_runs.as_ref().map(|w| w.iter().any(unfinished));
-        for run in &runs {
-            let workflow_run = workflow_runs.iter().flatten().find(|w| {
-                !w["check_suite_id"].is_null() && w["check_suite_id"] == run["check_suite"]["id"]
+        let workflow_runs = workflow_runs.unwrap_or_default();
+        for run in latest_by_name(&runs, &workflow_runs) {
+            let workflow_run = workflow_run_of(run, &workflow_runs);
+            // Whether a run of this check's workflow on the commit has yet to finish: it may
+            // run the job again, and a job run again shows its first attempt's failure until it
+            // starts; or it replaced this run, which it cancelled, and has yet to create its own
+            // check of this name.
+            let workflow_running = workflow_run.is_some_and(|own| {
+                workflow_runs
+                    .iter()
+                    .any(|w| w["workflow_id"] == own["workflow_id"] && unfinished(w))
             });
             let state = match (run["status"].as_str(), run["conclusion"].as_str()) {
                 (Some("completed"), Some("success" | "neutral" | "skipped")) => CheckState::Passed,
-                // A failed job of a workflow run that still runs may yet run again, and a job
-                // run again shows its first attempt's failure until it starts.
-                (Some("completed"), _) if workflow_run.is_some_and(unfinished) => {
-                    CheckState::Pending
-                }
+                (Some("completed"), _) if workflow_running => CheckState::Pending,
                 (Some("completed"), _) => CheckState::Failed,
                 _ => CheckState::Pending,
             };
@@ -254,10 +258,8 @@ impl Installation {
 }
 
 impl Installation {
-    /// The check runs on `sha`, without those of a workflow run that a later run of the same
-    /// workflow replaced: a push that triggers a workflow twice cancels the first run, and its
-    /// gate jobs still fail. And the workflow runs on `sha`, read only when a GitHub Actions
-    /// check run is on it.
+    /// The check runs on `sha`, the latest of each name in each check suite. And the workflow
+    /// runs on `sha`, read only when a GitHub Actions check run is on it.
     async fn check_runs(
         &self,
         repo: &RepoName,
@@ -278,15 +280,6 @@ impl Installation {
                 "workflow_runs",
             )
             .await?;
-        let replaced = replaced_suites(&workflow_runs);
-        let runs = runs
-            .into_iter()
-            .filter(|r| {
-                r["check_suite"]["id"]
-                    .as_u64()
-                    .is_none_or(|id| !replaced.contains(&id))
-            })
-            .collect();
         Ok((runs, Some(workflow_runs)))
     }
 
@@ -511,24 +504,50 @@ fn unfinished_status(status: &str) -> bool {
     )
 }
 
-/// The check suites of the workflow runs that a later run of the same workflow replaced.
-fn replaced_suites(workflow_runs: &[Value]) -> Vec<u64> {
-    let mut latest: BTreeMap<u64, u64> = BTreeMap::new();
-    for w in workflow_runs {
-        if let (Some(workflow), Some(id)) = (w["workflow_id"].as_u64(), w["id"].as_u64()) {
-            let newest = latest.entry(workflow).or_insert(id);
-            *newest = (*newest).max(id);
-        }
-    }
+/// The workflow run whose check suite `run` is in.
+fn workflow_run_of<'a>(run: &Value, workflow_runs: &'a [Value]) -> Option<&'a Value> {
     workflow_runs
         .iter()
-        .filter(|w| {
-            w["workflow_id"]
-                .as_u64()
-                .and_then(|workflow| latest.get(&workflow))
-                .is_some_and(|newest| w["id"].as_u64() != Some(*newest))
+        .find(|w| !w["check_suite_id"].is_null() && w["check_suite_id"] == run["check_suite"]["id"])
+}
+
+/// The check run that decides each name, as GitHub's required status checks read them. Of the
+/// runs of one workflow, the latest run that reports the name decides it: a later run that does
+/// not report it, as when it skips the job and a skipped job reports under its `name:`
+/// expression's text, leaves the earlier run's check standing. Across workflows and apps, the
+/// check that finished last decides, one still running being newer than any that finished.
+fn latest_by_name<'a>(runs: &'a [Value], workflow_runs: &[Value]) -> Vec<&'a Value> {
+    let workflow = |r: &Value| {
+        workflow_run_of(r, workflow_runs)
+            .and_then(|w| Some((w["workflow_id"].as_u64()?, w["id"].as_u64()?)))
+    };
+    let mut by_name: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
+    for run in runs {
+        if let Some(name) = run["name"].as_str() {
+            by_name.entry(name).or_default().push(run);
+        }
+    }
+    by_name
+        .into_values()
+        .filter_map(|candidates| {
+            let mut newest_run: BTreeMap<u64, u64> = BTreeMap::new();
+            for (id, run_id) in candidates.iter().filter_map(|r| workflow(r)) {
+                let newest = newest_run.entry(id).or_insert(run_id);
+                *newest = (*newest).max(run_id);
+            }
+            let age = |r: &Value| {
+                let done = r["completed_at"].as_str();
+                (
+                    done.is_none(),
+                    done.unwrap_or_default().to_owned(),
+                    r["id"].as_u64(),
+                )
+            };
+            candidates
+                .into_iter()
+                .filter(|r| workflow(r).is_none_or(|(id, run_id)| newest_run[&id] == run_id))
+                .max_by_key(|r| age(r))
         })
-        .filter_map(|w| w["check_suite_id"].as_u64())
         .collect()
 }
 
@@ -575,8 +594,9 @@ impl Installation {
         names: &[String],
     ) -> Result<Vec<CheckFailure>> {
         let mut found: BTreeMap<String, String> = BTreeMap::new();
-        let (runs, _) = self.check_runs(repo, sha).await?;
-        for run in &runs {
+        let (runs, workflow_runs) = self.check_runs(repo, sha).await?;
+        let latest = latest_by_name(&runs, workflow_runs.as_deref().unwrap_or_default());
+        for run in latest.iter().copied() {
             let Some(name) = run["name"]
                 .as_str()
                 .filter(|n| names.iter().any(|m| m == n))
@@ -587,7 +607,7 @@ impl Installation {
         }
         // A required check is often a gate job that only reports that the jobs it needs failed.
         // Those jobs ran in the same workflow run, which is one check suite.
-        let suites: Vec<&Value> = runs
+        let suites: Vec<&Value> = latest
             .iter()
             .filter(|r| {
                 r["app"]["slug"] == "github-actions"
@@ -1009,7 +1029,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_run_that_a_later_run_replaced_does_not_count() {
+    async fn a_cancelled_run_waits_for_the_later_run_that_replaced_it() {
         // Two pushes in a second ran the workflow twice. The first run was cancelled, and its
         // gate failed; the second still runs, and has no gate yet.
         let runs = r#"{"total_count":3,"check_runs":[
@@ -1017,9 +1037,9 @@ mod tests {
             {"name":"Integration Tests","status":"completed","conclusion":"failure","check_suite":{"id":10},"app":{"slug":"github-actions"}},
             {"name":"Lint","status":"completed","conclusion":"failure","check_suite":{"id":30},"app":{"slug":"github-actions"}}]}"#;
         let workflow_runs = r#"{"total_count":3,"workflow_runs":[
-            {"id":2,"workflow_id":7,"check_suite_id":20},
-            {"id":1,"workflow_id":7,"check_suite_id":10},
-            {"id":3,"workflow_id":8,"check_suite_id":30}]}"#;
+            {"id":2,"workflow_id":7,"check_suite_id":20,"status":"in_progress"},
+            {"id":1,"workflow_id":7,"check_suite_id":10,"status":"completed"},
+            {"id":3,"workflow_id":8,"check_suite_id":30,"status":"completed"}]}"#;
         let (gh, _) = crate::app::fake::serve(vec![
             (200, "", runs),
             (200, "", workflow_runs),
@@ -1035,6 +1055,130 @@ mod tests {
         assert_eq!(
             checks.verdict(&["Lint".into()]),
             (CheckState::Failed, vec!["Lint".to_owned()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_run_that_skips_a_required_check_under_another_name_does_not_hide_it() {
+        // nebula-desktop PR #6303's head: three runs of one workflow. The first ran the required
+        // jobs and passed; the two later ones skipped them, and a skipped job reports under its
+        // `name:` expression's text, so they never report the required names.
+        let runs = r#"{"total_count":22,"check_runs":[
+            {"id":144206428290,"name":"github.event_name && 'Desktop Pack Gate'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206426789,"name":"github.event_name && 'Desktop Vitest'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206426042,"name":"github.event_name && 'Umbrella Bun test'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206425750,"name":"github.event_name && 'CLI Bun test'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206425011,"name":"github.event_name && 'Lint and ratchets'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206425006,"name":"github.event_name && 'Typecheck and build'","status":"completed","conclusion":"skipped","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144206422673,"name":"Source checks","status":"completed","conclusion":"success","check_suite":{"id":127360383410},"app":{"slug":"github-actions"}},
+            {"id":144187246677,"name":"Desktop Pack Gate","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186637905,"name":"github.event_name && 'Desktop Pack Gate'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186637368,"name":"Socket Security: Pull Request Alerts","status":"completed","conclusion":"success","check_suite":{"id":127345221055},"app":{"slug":"socket-security"}},
+            {"id":144186637167,"name":"github.event_name && 'CLI Bun test'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186636988,"name":"github.event_name && 'Desktop Vitest'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186636279,"name":"github.event_name && 'Typecheck and build'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186635298,"name":"github.event_name && 'Umbrella Bun test'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186634901,"name":"github.event_name && 'Lint and ratchets'","status":"completed","conclusion":"skipped","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186632663,"name":"Source checks","status":"completed","conclusion":"success","check_suite":{"id":127345280329},"app":{"slug":"github-actions"}},
+            {"id":144186586706,"name":"Desktop Vitest","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186586377,"name":"Umbrella Bun test","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186586376,"name":"CLI Bun test","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186585985,"name":"Source checks","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186585828,"name":"Typecheck and build","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}},
+            {"id":144186585115,"name":"Lint and ratchets","status":"completed","conclusion":"success","check_suite":{"id":127345244986},"app":{"slug":"github-actions"}}]}"#;
+        let workflow_runs = r#"{"total_count":3,"workflow_runs":[
+            {"id":47092958204,"workflow_id":264948576,"check_suite_id":127360383410,"status":"completed","run_attempt":1},
+            {"id":47087282014,"workflow_id":264948576,"check_suite_id":127345280329,"status":"completed","run_attempt":1},
+            {"id":47087268633,"workflow_id":264948576,"check_suite_id":127345244986,"status":"completed","run_attempt":1}]}"#;
+        let (gh, _) = crate::app::fake::serve(vec![
+            (200, "", runs),
+            (200, "", workflow_runs),
+            (200, "", r#"{"total_count":0,"statuses":[]}"#),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let checks = gh.checks(&repo, "abc").await.unwrap();
+        let required = [
+            "CLI Bun test",
+            "Desktop Pack Gate",
+            "Desktop Vitest",
+            "Lint and ratchets",
+            "Typecheck and build",
+            "Umbrella Bun test",
+        ]
+        .map(String::from);
+        assert_eq!(checks.verdict(&required), (CheckState::Passed, vec![]));
+        assert!(checks.unreported(&required).is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_latest_run_of_a_workflow_that_reports_a_name_decides_it() {
+        // Two finished runs of workflow 7: `scan` was cancelled in the first and passed in the
+        // second; `test` failed in the second, though the first's passed after it. `lint` failed
+        // in the first, and another app's `lint` passed after it.
+        let runs = r#"{"total_count":6,"check_runs":[
+            {"id":11,"name":"scan","status":"completed","conclusion":"cancelled","completed_at":"2026-12-03T10:00:00Z","check_suite":{"id":10},"app":{"slug":"github-actions"}},
+            {"id":22,"name":"test","status":"completed","conclusion":"failure","completed_at":"2026-12-03T10:06:00Z","check_suite":{"id":20},"app":{"slug":"github-actions"}},
+            {"id":21,"name":"scan","status":"completed","conclusion":"success","completed_at":"2026-12-03T10:05:00Z","check_suite":{"id":20},"app":{"slug":"github-actions"}},
+            {"id":12,"name":"test","status":"completed","conclusion":"success","completed_at":"2026-12-03T10:10:00Z","check_suite":{"id":10},"app":{"slug":"github-actions"}},
+            {"id":13,"name":"lint","status":"completed","conclusion":"failure","completed_at":"2026-12-03T10:01:00Z","check_suite":{"id":10},"app":{"slug":"github-actions"}},
+            {"id":31,"name":"lint","status":"completed","conclusion":"success","completed_at":"2026-12-03T10:09:00Z","check_suite":{"id":30},"app":{"slug":"other-ci"}}]}"#;
+        let workflow_runs = r#"{"total_count":2,"workflow_runs":[
+            {"id":1,"workflow_id":7,"check_suite_id":10,"status":"completed","run_attempt":1},
+            {"id":2,"workflow_id":7,"check_suite_id":20,"status":"completed","run_attempt":1}]}"#;
+        let (gh, _) = crate::app::fake::serve(vec![
+            (200, "", runs),
+            (200, "", workflow_runs),
+            (200, "", r#"{"total_count":0,"statuses":[]}"#),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let checks = gh.checks(&repo, "abc").await.unwrap();
+        assert_eq!(checks.by_name["scan"], CheckState::Passed);
+        assert_eq!(checks.by_name["test"], CheckState::Failed);
+        assert_eq!(checks.by_name["lint"], CheckState::Passed);
+        assert_eq!(checks.reruns, BTreeMap::from([("test".to_owned(), 2)]));
+    }
+
+    #[tokio::test]
+    async fn a_failed_gate_brings_its_own_runs_jobs_though_a_later_run_has_one_of_that_name() {
+        // Run 1 has the failed gate and its failed `shard`; run 2 skipped the gate under another
+        // name, and its `shard` passed.
+        let run = |id: u64, name: &str, conclusion: &str, suite: u64| {
+            format!(
+                r#"{{"id":{id},"name":"{name}","status":"completed","conclusion":"{conclusion}","check_suite":{{"id":{suite}}},"app":{{"slug":"github-actions"}},"output":{{}}}}"#
+            )
+        };
+        let runs = format!(
+            r#"{{"total_count":3,"check_runs":[{},{},{}]}}"#,
+            run(1, "gate", "failure", 10),
+            run(2, "shard", "failure", 10),
+            run(3, "shard", "success", 20),
+        );
+        let (gh, requests) = crate::app::fake::serve(vec![
+            (200, "", Box::leak(runs.into_boxed_str())),
+            (
+                200,
+                "",
+                r#"{"total_count":2,"workflow_runs":[
+                    {"id":1,"workflow_id":7,"check_suite_id":10,"status":"completed"},
+                    {"id":2,"workflow_id":7,"check_suite_id":20,"status":"completed"}]}"#,
+            ),
+            (200, "", "gate failed"),
+            (200, "", "FAIL shard"),
+            (200, "", r#"{"total_count":0,"statuses":[]}"#),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let failures = gh
+            .check_failures(&repo, "abc", &["gate".into()])
+            .await
+            .unwrap();
+        let names: Vec<&str> = failures.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["gate", "shard"]);
+        assert_eq!(
+            requests.lock()[3],
+            "GET /repos/o/r/actions/jobs/2/logs HTTP/1.1"
         );
     }
 

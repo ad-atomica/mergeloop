@@ -78,6 +78,10 @@ pub enum EjectReason {
     },
     /// What the queue would have to do to a fork PR, it may not.
     Fork(String),
+    /// The model provider would not run the agent the PR's job needed, for as long as the queue
+    /// runs a job again on errors outside the PR: its key had no credit or was refused, or the
+    /// provider was over its limit or down.
+    AgentUnavailable(String),
 }
 
 /// How long a PR's required checks may take, after a publish. A check that never finishes would
@@ -104,6 +108,7 @@ impl EjectReason {
             Self::HeadNotFollowed { .. } => "head-not-followed",
             Self::NoRunStarted { .. } => "no-run-started",
             Self::Fork(_) => "fork",
+            Self::AgentUnavailable(_) => "agent-unavailable",
         }
     }
 
@@ -117,7 +122,10 @@ impl EjectReason {
             | Self::ChecksMissing(_)
             | Self::HeadNotFollowed { .. }
             | Self::NoRunStarted { .. } => true,
-            Self::RebaseFailed(_) | Self::BaseMovedOutsideQueue | Self::Fork(_) => false,
+            Self::RebaseFailed(_)
+            | Self::AgentUnavailable(_)
+            | Self::BaseMovedOutsideQueue
+            | Self::Fork(_) => false,
         }
     }
 }
@@ -176,6 +184,10 @@ impl std::fmt::Display for EjectReason {
                 checks.join(", ")
             ),
             Self::Fork(r) => f.write_str(r),
+            Self::AgentUnavailable(r) => write!(
+                f,
+                "the model provider would not run MergeLoop's agent ({r}), so the job never reached the branch. Nothing in the PR is at fault: queue it again once the provider is back, or its key has credit and works"
+            ),
         }
     }
 }

@@ -66,6 +66,26 @@ impl AgentTimedOut {
     }
 }
 
+/// The model provider would not run the agent a job needed: its key has no credit or was
+/// refused, or the provider is over its limit or down. That says nothing of the PR.
+#[derive(Debug)]
+pub struct AgentUnavailable(pub String);
+
+impl std::fmt::Display for AgentUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentUnavailable {}
+
+impl AgentUnavailable {
+    /// The provider's refusal `e` is, or wraps, if it is one.
+    pub fn of(e: &anyhow::Error) -> Option<&AgentUnavailable> {
+        e.chain().find_map(|c| c.downcast_ref::<AgentUnavailable>())
+    }
+}
+
 /// Runs `<program> <args> job --out <dir>` on this machine. No isolation.
 pub struct LocalExecutor {
     pub program: PathBuf,
