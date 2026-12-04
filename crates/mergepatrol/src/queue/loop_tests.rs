@@ -13,8 +13,8 @@ use mergepatrol_core::{
 use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
 use mergepatrol_github::{
-    BranchMerge, BranchRules, CheckListing, Checks, HeadRepository, ListedCheckRun,
-    ListedWorkflowRun, RepoOwner, StackRef,
+    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, HeadRepository, JobFailure,
+    ListedCheckRun, ListedWorkflowRun, RepoOwner, StackRef,
 };
 use mergepatrol_store::{
     AgentTask, BillingStore, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord,
@@ -168,6 +168,9 @@ struct State {
     flaky: bool,
     /// Why GitHub refuses to run failed jobs again, if it does.
     rerun_refused: Option<String>,
+    /// What ended the failed jobs: no step, as a lost runner does, or by default the `test`
+    /// step.
+    lost_runner: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -726,6 +729,26 @@ impl GitHub for Fake {
             .map(|name| CheckFailure {
                 name: name.clone(),
                 details: "it broke".into(),
+            })
+            .collect())
+    }
+    async fn failed_jobs(
+        &self,
+        _: &RepoName,
+        run: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        let s = self.state.lock().unwrap();
+        let cause = match s.lost_runner {
+            true => JobFailure::Infrastructure("failure".into()),
+            false => JobFailure::Step("test".into()),
+        };
+        Ok(names
+            .iter()
+            .map(|name| FailedJob {
+                name: name.clone(),
+                url: format!("https://github.com/o/r/actions/runs/{run}/job/{name}"),
+                cause: cause.clone(),
             })
             .collect())
     }
@@ -1820,6 +1843,7 @@ fn ctx(store: Arc<Mem>) -> Ctx {
         reviews: Default::default(),
         caches: Default::default(),
         prep: Default::default(),
+        flakes: Default::default(),
     }
 }
 
@@ -3836,15 +3860,65 @@ async fn a_failed_job_runs_again_once_and_a_flaky_one_merges_with_no_fix() {
     assert_eq!(run.gh.with(|s| s.reran.clone()), ["pr-1-r1"]);
     assert_eq!(
         run.kinds(1),
-        ["enqueued", "rebasing", "published", "rerunning", "merged"]
+        [
+            "enqueued",
+            "rebasing",
+            "published",
+            "rerunning",
+            "rerun-passed",
+            "merged"
+        ]
     );
-    let comments = run.gh.with(|s| s.comments.clone());
+    let comments = comments_on(&run, 1);
     assert!(
         comments
             .iter()
-            .any(|(_, c)| c.contains("Running the failed jobs again once")),
+            .any(|c| c.contains("Running the failed jobs again once")),
         "{comments:?}"
     );
+    let job = "`ci`, a test failure, in its step `test` ([failed attempt](https://github.com/o/r/actions/runs/1/job/ci))";
+    assert_eq!(rerun_passed(&run, 1), [job]);
+    assert_eq!(
+        comments.last().unwrap(),
+        &format!(
+            "Merged as {}.\n\nIts failed jobs passed when they ran again, so their failure was likely flaky: {job}.",
+            run.gh.with(|s| s.merge_commits[&1].clone())
+        )
+    );
+}
+
+/// What each `rerun-passed` event on PR `number` says.
+fn rerun_passed(run: &Run, number: PrNumber) -> Vec<String> {
+    let events = run.store.events.lock().unwrap();
+    let passed = events
+        .iter()
+        .filter(|(n, k, _)| *n == number && k == "rerun-passed");
+    passed.map(|(.., message)| message.clone()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_passes_after_a_lost_runner_reports_an_infrastructure_failure() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.lost_runner = true;
+    }));
+    run.tick().await;
+    let [passed] = &rerun_passed(&run, 1)[..] else {
+        panic!("{:?}", run.kinds(1));
+    };
+    assert!(
+        passed.contains("an infrastructure failure: no step failed, and the job ended `failure`"),
+        "{passed}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_job_that_fails_again_reports_no_flake() {
+    let run = Run::on_the_lane(Fake::new(failing_job));
+    run.tick().await;
+    assert!(rerun_passed(&run, 1).is_empty(), "{:?}", run.kinds(1));
+    assert_eq!(comments_on(&run, 1).last().unwrap().lines().count(), 1);
 }
 
 #[tokio::test(start_paused = true)]

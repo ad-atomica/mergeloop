@@ -16,6 +16,58 @@ pub enum CheckState {
     Failed,
 }
 
+/// A GitHub Actions job that failed, as one of its attempts ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedJob {
+    pub name: String,
+    /// The failed attempt's page, with its log.
+    pub url: String,
+    pub cause: JobFailure,
+}
+
+/// What ended a failed job, as GitHub Actions concluded the job and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobFailure {
+    /// This step of the job's own failed: a test or build failure.
+    Step(String),
+    /// No step failed, and the job ended with this conclusion: the runner or GitHub Actions
+    /// ended it, as a lost runner or a timeout does.
+    Infrastructure(String),
+}
+
+impl FailedJob {
+    /// `job` as the jobs API lists it, if it failed or timed out.
+    fn of(job: &Value) -> Option<Self> {
+        let conclusion = job["conclusion"].as_str()?;
+        if !matches!(conclusion, "failure" | "timed_out") {
+            return None;
+        }
+        let steps = job["steps"].as_array().map_or(&[][..], Vec::as_slice);
+        let step = steps.iter().find(|s| s["conclusion"] == "failure");
+        let cause = match step.and_then(|s| s["name"].as_str()) {
+            Some(step) => JobFailure::Step(step.into()),
+            None => JobFailure::Infrastructure(conclusion.into()),
+        };
+        Some(Self {
+            name: job["name"].as_str()?.into(),
+            url: job["html_url"].as_str()?.into(),
+            cause,
+        })
+    }
+}
+
+impl std::fmt::Display for JobFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Step(step) => write!(f, "a test failure, in its step `{step}`"),
+            Self::Infrastructure(conclusion) => write!(
+                f,
+                "an infrastructure failure: no step failed, and the job ended `{conclusion}`"
+            ),
+        }
+    }
+}
+
 /// The checks on one commit, by name. Check runs and commit statuses both count.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Checks {
@@ -296,6 +348,23 @@ impl Installation {
             ),
             s => bail!("POST {path}: {s} {}", res.body),
         }
+    }
+
+    /// The jobs of the workflow run `run_id` named in `names` that failed on its latest attempt,
+    /// each with its page and why GitHub Actions ended it.
+    pub async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        let path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest");
+        let jobs = self.all_pages(&path, "jobs").await?;
+        Ok(jobs
+            .iter()
+            .filter(|job| names.iter().any(|n| job["name"] == n.as_str()))
+            .filter_map(FailedJob::of)
+            .collect())
     }
 
     /// Why GitHub refused an Actions write, from what the App requests and what this
@@ -1272,6 +1341,39 @@ mod tests {
             "{unrequested}"
         );
         assert!(!unrequested.contains("accepts"), "{unrequested}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_says_whether_a_step_or_its_runner_failed() {
+        let jobs = r#"{"total_count":4,"jobs":[
+            {"name":"test","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/11",
+             "steps":[{"name":"Checkout","conclusion":"success"},{"name":"Run tests","conclusion":"failure"}]},
+            {"name":"e2e","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/12",
+             "steps":[{"name":"Checkout","conclusion":"success"}]},
+            {"name":"slow","conclusion":"timed_out","html_url":"https://github.com/o/r/actions/runs/1/job/13","steps":[]},
+            {"name":"lint","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/14","steps":[]},
+            {"name":"build","conclusion":"success","html_url":"https://github.com/o/r/actions/runs/1/job/15","steps":[]}]}"#;
+        let (gh, requests) = crate::app::fake::serve(vec![(200, "", jobs)]).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let names = ["test", "e2e", "slow", "build"].map(String::from);
+        let failed = gh.failed_jobs(&repo, 1, &names).await.unwrap();
+        assert_eq!(
+            requests.lock()[0],
+            "GET /repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1 HTTP/1.1"
+        );
+        let job = |name: &str, n: u8, cause| FailedJob {
+            name: name.into(),
+            url: format!("https://github.com/o/r/actions/runs/1/job/{n}"),
+            cause,
+        };
+        assert_eq!(
+            failed,
+            [
+                job("test", 11, JobFailure::Step("Run tests".into())),
+                job("e2e", 12, JobFailure::Infrastructure("failure".into())),
+                job("slow", 13, JobFailure::Infrastructure("timed_out".into())),
+            ]
+        );
     }
 
     #[tokio::test]

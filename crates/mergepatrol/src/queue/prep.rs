@@ -296,7 +296,7 @@ pub(super) async fn hold(
         let checks = gh.checks(&key.repo, sha).await?;
         let (state, names) = checks.verdict(&required);
         match state {
-            CheckState::Passed => {}
+            CheckState::Passed => super::report_rerun_passed(ctx, key, sha).await?,
             CheckState::Failed => {
                 let runs: BTreeSet<u64> = names
                     .iter()
@@ -437,7 +437,7 @@ async fn job(ctx: &Ctx, gh: &Installation, w: &Wanted) -> Result<Event> {
         } => {
             record_all(ctx, key, &prs, "rerunning", &failed.join(", ")).await?;
             let sha = &unit.layers[*layer].head_ref_oid;
-            return rerun_failed(gh, &key.repo, sha, runs).await;
+            return rerun_failed(ctx, gh, key, &prs, sha, failed, runs).await;
         }
         Work::Rebase => {
             let onto = format!("onto {}", key.trunk);
