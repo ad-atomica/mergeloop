@@ -291,10 +291,28 @@ impl Installation {
         match res.status {
             s if s.is_success() => Ok(()),
             StatusCode::FORBIDDEN => bail!(
-                "GitHub refused to run the failed jobs again: the GitHub App needs the `actions: write` permission, which the account's owner accepts on GitHub"
+                "GitHub refused to run the failed jobs again: {}",
+                self.why_actions_refused(&res.body).await?
             ),
             s => bail!("POST {path}: {s} {}", res.body),
         }
+    }
+
+    /// Why GitHub refused an Actions write, from what the App requests and what this
+    /// installation accepted: only a request the installation has yet to accept is the account
+    /// owner's to accept.
+    async fn why_actions_refused(&self, refusal: &Value) -> Result<String> {
+        let requested = self.get_as_app("/app").await?;
+        if requested["permissions"]["actions"] != "write" {
+            return Ok("the GitHub App does not request the `actions: write` permission; the App's owner adds it to the App's permissions on GitHub".into());
+        }
+        let installed = self
+            .get_as_app(&format!("/app/installations/{}", self.id))
+            .await?;
+        Ok(match installed["permissions"]["actions"] == "write" {
+            false => "the GitHub App's request for the `actions: write` permission is pending; the account's owner accepts it on GitHub".into(),
+            true => format!("{refusal}"),
+        })
     }
 
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
@@ -1192,6 +1210,8 @@ mod tests {
         );
     }
 
+    const REFUSED: &str = r#"{"message":"Resource not accessible by integration"}"#;
+
     #[tokio::test]
     async fn a_job_failed_on_its_first_attempt_may_run_again_once() {
         // `test` failed on the first attempt of run 1, and `lint` on the second of run 2. Run 3
@@ -1210,11 +1230,13 @@ mod tests {
             (200, "", workflow_runs),
             (200, "", r#"{"total_count":0,"statuses":[]}"#),
             (201, "", "{}"),
-            (
-                403,
-                "",
-                r#"{"message":"Resource not accessible by integration"}"#,
-            ),
+            // Refused while the request for `actions: write` is pending.
+            (403, "", REFUSED),
+            (200, "", r#"{"permissions":{"actions":"write"}}"#),
+            (200, "", r#"{"permissions":{"actions":"read"}}"#),
+            // Refused while the App does not request it.
+            (403, "", REFUSED),
+            (200, "", r#"{"permissions":{"checks":"write"}}"#),
         ])
         .await;
         let repo = RepoName::parse("o/r").unwrap();
@@ -1229,11 +1251,27 @@ mod tests {
             requests.lock()[3],
             "POST /repos/o/r/actions/runs/1/rerun-failed-jobs HTTP/1.1"
         );
-        let refused = gh.rerun_failed_jobs(&repo, 1).await.unwrap_err();
+        let pending = gh
+            .rerun_failed_jobs(&repo, 1)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            refused.to_string().contains("`actions: write`"),
-            "{refused}"
+            pending.contains("request for the `actions: write` permission is pending"),
+            "{pending}"
         );
+        assert_eq!(requests.lock()[5], "GET /app HTTP/1.1");
+        assert_eq!(requests.lock()[6], "GET /app/installations/1 HTTP/1.1");
+        let unrequested = gh
+            .rerun_failed_jobs(&repo, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unrequested.contains("does not request the `actions: write` permission"),
+            "{unrequested}"
+        );
+        assert!(!unrequested.contains("accepts"), "{unrequested}");
     }
 
     #[tokio::test]

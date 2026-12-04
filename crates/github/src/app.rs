@@ -392,6 +392,23 @@ impl Installation {
         Ok(res.body["full_name"].as_str().and_then(RepoName::parse))
     }
 
+    /// A GET as the App itself, signed with its JWT, for what only the App reads: its registration
+    /// and what its installations accepted.
+    pub(crate) async fn get_as_app(&self, path: &str) -> Result<Value> {
+        let app = &self.app;
+        Ok(app
+            .http
+            .get(format!("{}{path}", app.api))
+            .bearer_auth(app.jwt()?)
+            .headers(api_headers())
+            .send()
+            .await?
+            .error_for_status()
+            .with_context(|| format!("GET {path}"))?
+            .json()
+            .await?)
+    }
+
     /// A REST call that returns the status and the body, for callers that branch on the status.
     pub(crate) async fn request(
         &self,
