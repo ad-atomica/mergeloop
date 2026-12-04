@@ -162,10 +162,14 @@ async fn read(
         .remove(0);
     let exits = app.store.last_exits(id, repo, &[number]).await?;
     let exit = exits.iter().find(|e| e.pr == number);
-    let events = app
-        .store
-        .events(id, repo, Some(number), EVENTS_READ)
-        .await?;
+    // A stack's hold is on a layer, whose review logs its events on that layer alone.
+    let held = status
+        .queue
+        .as_ref()
+        .and_then(|q| q.hold.as_ref())
+        .and_then(|h| h.layer)
+        .map_or(number, u64::from);
+    let events = app.store.events(id, repo, Some(held), EVENTS_READ).await?;
     let enqueued = app.store.last_enqueued(id, repo, number).await?;
     // Only an ejection out of the queue is told against the PR's head.
     let judged = exit
