@@ -2439,13 +2439,17 @@ async fn finish(
             exit(ctx, key, unit.number, "dequeued", &why, None, None).await?;
         }
     }
+    ctx.store.save_lane(key, lane).await?;
+    // Only once the lane is saved: until then a retry of the merge's cleanup writes the comment
+    // again, and needs the notes.
     if left {
         ctx.flakes.forget(key, &prs);
     }
-    ctx.store.save_lane(key, lane).await
+    Ok(())
 }
 
-/// The entry `number` merged as `sha`, with its PRs `prs`.
+/// The entry `number` merged as `sha`, with its PRs `prs`. The caller forgets their flake notes once
+/// the lane is saved: a retry of this reports with them again.
 async fn merged(
     ctx: &Ctx,
     settings: &RepoSettings,
@@ -2465,7 +2469,6 @@ async fn merged(
         async move { gh.sticky_comment(repo, *n, &body).await }
     }))
     .await?;
-    ctx.flakes.forget(key, prs);
     for n in prs {
         tokio::try_join!(
             gh.remove_label(repo, *n, &labels.trigger),
@@ -2585,6 +2588,7 @@ async fn resume_merge(
             lane.remove(merge.number);
             merged(ctx, settings, gh, key, &merged_prs, &sha).await?;
             ctx.store.save_lane(key, lane).await?;
+            ctx.flakes.forget(key, &merged_prs);
             return Ok(true);
         }
         None
@@ -2595,6 +2599,9 @@ async fn resume_merge(
         merged(ctx, settings, gh, key, &merge.prs, sha).await?;
     }
     ctx.store.save_lane(key, lane).await?;
+    if sha.is_some() {
+        ctx.flakes.forget(key, &merge.prs);
+    }
     Ok(sha.is_some())
 }
 

@@ -1115,6 +1115,8 @@ impl Sandbox for Scripted {
 struct Mem {
     lanes: Mutex<HashMap<LaneKey, Lane>>,
     events: Mutex<Vec<(PrNumber, String, String)>>,
+    /// Fail saving a lane that has no entries left, as after a merge.
+    fail_empty_lane_save: Mutex<bool>,
     /// Each exit's PR, outcome, and title.
     exits: Mutex<Vec<(PrNumber, String, String)>>,
     /// Each exit's PR, and the head its ejection judged.
@@ -1543,6 +1545,12 @@ impl Store for Mem {
             .unwrap_or_default())
     }
     async fn save_lane(&self, key: &LaneKey, lane: &Lane) -> Result<()> {
+        if *self.fail_empty_lane_save.lock().unwrap()
+            && lane.entries.is_empty()
+            && lane.merging.is_none()
+        {
+            bail!("saving the merged lane failed");
+        }
         self.lanes.lock().unwrap().insert(key.clone(), lane.clone());
         Ok(())
     }
@@ -3885,6 +3893,35 @@ async fn a_failed_job_runs_again_once_and_a_flaky_one_merges_with_no_fix() {
             run.gh.with(|s| s.merge_commits[&1].clone())
         )
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_retried_after_a_label_error_keeps_the_flaky_jobs_in_its_comment() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.failing_label_removals = 1;
+    }));
+    assert!(run.try_tick().await.is_err());
+    let first = comments_on(&run, 1).last().unwrap().clone();
+    assert!(first.contains("likely flaky: `ci`"), "{first}");
+    run.tick().await;
+    assert_eq!(comments_on(&run, 1).last().unwrap(), &first);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_retried_after_a_lane_save_error_keeps_the_flaky_jobs_in_its_comment() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+    }));
+    *run.store.fail_empty_lane_save.lock().unwrap() = true;
+    assert!(run.try_tick().await.is_err());
+    let first = comments_on(&run, 1).last().unwrap().clone();
+    assert!(first.contains("likely flaky: `ci`"), "{first}");
+    *run.store.fail_empty_lane_save.lock().unwrap() = false;
+    run.tick().await;
+    assert_eq!(comments_on(&run, 1).last().unwrap(), &first);
 }
 
 /// What each `rerun-passed` event on PR `number` says.
