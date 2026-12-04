@@ -16,6 +16,58 @@ pub enum CheckState {
     Failed,
 }
 
+/// A GitHub Actions job that failed, as one of its attempts ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedJob {
+    pub name: String,
+    /// The failed attempt's page, with its log.
+    pub url: String,
+    pub cause: JobFailure,
+}
+
+/// What ended a failed job, as GitHub Actions concluded the job and its steps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum JobFailure {
+    /// This step of the job's own failed: a test or build failure.
+    Step(String),
+    /// No step failed, and the job ended with this conclusion: the runner or GitHub Actions
+    /// ended it, as a lost runner or a timeout does.
+    Infrastructure(String),
+}
+
+impl FailedJob {
+    /// `job` as the jobs API lists it, if it failed or timed out.
+    fn of(job: &Value) -> Option<Self> {
+        let conclusion = job["conclusion"].as_str()?;
+        if !matches!(conclusion, "failure" | "timed_out") {
+            return None;
+        }
+        let steps = job["steps"].as_array().map_or(&[][..], Vec::as_slice);
+        let step = steps.iter().find(|s| s["conclusion"] == "failure");
+        let cause = match step.and_then(|s| s["name"].as_str()) {
+            Some(step) => JobFailure::Step(step.into()),
+            None => JobFailure::Infrastructure(conclusion.into()),
+        };
+        Some(Self {
+            name: job["name"].as_str()?.into(),
+            url: job["html_url"].as_str()?.into(),
+            cause,
+        })
+    }
+}
+
+impl std::fmt::Display for JobFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Self::Step(step) => write!(f, "a test failure, in its step `{step}`"),
+            Self::Infrastructure(conclusion) => write!(
+                f,
+                "an infrastructure failure: no step failed, and the job ended `{conclusion}`"
+            ),
+        }
+    }
+}
+
 /// The checks on one commit, by name. Check runs and commit statuses both count.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Checks {
@@ -291,10 +343,45 @@ impl Installation {
         match res.status {
             s if s.is_success() => Ok(()),
             StatusCode::FORBIDDEN => bail!(
-                "GitHub refused to run the failed jobs again: the GitHub App needs the `actions: write` permission, which the account's owner accepts on GitHub"
+                "GitHub refused to run the failed jobs again: {}",
+                self.why_actions_refused(&res.body).await?
             ),
             s => bail!("POST {path}: {s} {}", res.body),
         }
+    }
+
+    /// The jobs of the workflow run `run_id` named in `names` that failed on its latest attempt,
+    /// each with its page and why GitHub Actions ended it.
+    pub async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        let path = format!("/repos/{repo}/actions/runs/{run_id}/jobs?filter=latest");
+        let jobs = self.all_pages(&path, "jobs").await?;
+        Ok(jobs
+            .iter()
+            .filter(|job| names.iter().any(|n| job["name"] == n.as_str()))
+            .filter_map(FailedJob::of)
+            .collect())
+    }
+
+    /// Why GitHub refused an Actions write, from what the App requests and what this
+    /// installation accepted: only a request the installation has yet to accept is the account
+    /// owner's to accept.
+    async fn why_actions_refused(&self, refusal: &Value) -> Result<String> {
+        let requested = self.get_as_app("/app").await?;
+        if requested["permissions"]["actions"] != "write" {
+            return Ok("the GitHub App does not request the `actions: write` permission; the App's owner adds it to the App's permissions on GitHub".into());
+        }
+        let installed = self
+            .get_as_app(&format!("/app/installations/{}", self.id))
+            .await?;
+        Ok(match installed["permissions"]["actions"] == "write" {
+            false => "the GitHub App's request for the `actions: write` permission is pending; the account's owner accepts it on GitHub".into(),
+            true => format!("{refusal}"),
+        })
     }
 
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
@@ -1192,6 +1279,8 @@ mod tests {
         );
     }
 
+    const REFUSED: &str = r#"{"message":"Resource not accessible by integration"}"#;
+
     #[tokio::test]
     async fn a_job_failed_on_its_first_attempt_may_run_again_once() {
         // `test` failed on the first attempt of run 1, and `lint` on the second of run 2. Run 3
@@ -1210,11 +1299,13 @@ mod tests {
             (200, "", workflow_runs),
             (200, "", r#"{"total_count":0,"statuses":[]}"#),
             (201, "", "{}"),
-            (
-                403,
-                "",
-                r#"{"message":"Resource not accessible by integration"}"#,
-            ),
+            // Refused while the request for `actions: write` is pending.
+            (403, "", REFUSED),
+            (200, "", r#"{"permissions":{"actions":"write"}}"#),
+            (200, "", r#"{"permissions":{"actions":"read"}}"#),
+            // Refused while the App does not request it.
+            (403, "", REFUSED),
+            (200, "", r#"{"permissions":{"checks":"write"}}"#),
         ])
         .await;
         let repo = RepoName::parse("o/r").unwrap();
@@ -1229,10 +1320,59 @@ mod tests {
             requests.lock()[3],
             "POST /repos/o/r/actions/runs/1/rerun-failed-jobs HTTP/1.1"
         );
-        let refused = gh.rerun_failed_jobs(&repo, 1).await.unwrap_err();
+        let pending = gh
+            .rerun_failed_jobs(&repo, 1)
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(
-            refused.to_string().contains("`actions: write`"),
-            "{refused}"
+            pending.contains("request for the `actions: write` permission is pending"),
+            "{pending}"
+        );
+        assert_eq!(requests.lock()[5], "GET /app HTTP/1.1");
+        assert_eq!(requests.lock()[6], "GET /app/installations/1 HTTP/1.1");
+        let unrequested = gh
+            .rerun_failed_jobs(&repo, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unrequested.contains("does not request the `actions: write` permission"),
+            "{unrequested}"
+        );
+        assert!(!unrequested.contains("accepts"), "{unrequested}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_job_says_whether_a_step_or_its_runner_failed() {
+        let jobs = r#"{"total_count":4,"jobs":[
+            {"name":"test","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/11",
+             "steps":[{"name":"Checkout","conclusion":"success"},{"name":"Run tests","conclusion":"failure"}]},
+            {"name":"e2e","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/12",
+             "steps":[{"name":"Checkout","conclusion":"success"}]},
+            {"name":"slow","conclusion":"timed_out","html_url":"https://github.com/o/r/actions/runs/1/job/13","steps":[]},
+            {"name":"lint","conclusion":"failure","html_url":"https://github.com/o/r/actions/runs/1/job/14","steps":[]},
+            {"name":"build","conclusion":"success","html_url":"https://github.com/o/r/actions/runs/1/job/15","steps":[]}]}"#;
+        let (gh, requests) = crate::app::fake::serve(vec![(200, "", jobs)]).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let names = ["test", "e2e", "slow", "build"].map(String::from);
+        let failed = gh.failed_jobs(&repo, 1, &names).await.unwrap();
+        assert_eq!(
+            requests.lock()[0],
+            "GET /repos/o/r/actions/runs/1/jobs?filter=latest&per_page=100&page=1 HTTP/1.1"
+        );
+        let job = |name: &str, n: u8, cause| FailedJob {
+            name: name.into(),
+            url: format!("https://github.com/o/r/actions/runs/1/job/{n}"),
+            cause,
+        };
+        assert_eq!(
+            failed,
+            [
+                job("test", 11, JobFailure::Step("Run tests".into())),
+                job("e2e", 12, JobFailure::Infrastructure("failure".into())),
+                job("slow", 13, JobFailure::Infrastructure("timed_out".into())),
+            ]
         );
     }
 

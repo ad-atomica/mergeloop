@@ -189,6 +189,7 @@ async fn orchestrator() -> Result<()> {
         reviews: Default::default(),
         caches: Default::default(),
         prep: Default::default(),
+        flakes: Default::default(),
         config,
     });
 

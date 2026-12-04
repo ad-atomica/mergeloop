@@ -5,8 +5,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mergepatrol_core::{CheckFailure, ConfigText, LabelSpec, Labels, PrNumber, RepoName};
 use mergepatrol_github::{
-    BranchMerge, BranchRules, CheckListing, Checks, Installation, MergeOutcome, PullRequest,
-    RepoSnapshot,
+    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, Installation, MergeOutcome,
+    PullRequest, RepoSnapshot,
 };
 
 #[async_trait]
@@ -50,6 +50,13 @@ pub trait GitHub: Send + Sync {
         sha: &str,
         names: &[String],
     ) -> Result<Vec<CheckFailure>>;
+    /// The jobs of the workflow run `run_id` named in `names` that failed on its latest attempt.
+    async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>>;
     /// Runs the failed jobs of the workflow run `run_id`, one of `sha`'s, again.
     async fn rerun_failed_jobs(&self, repo: &RepoName, sha: &str, run_id: u64) -> Result<()>;
     async fn merge(
@@ -188,6 +195,14 @@ impl GitHub for Installation {
         names: &[String],
     ) -> Result<Vec<CheckFailure>> {
         Installation::check_failures(self, repo, sha, names).await
+    }
+    async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        Installation::failed_jobs(self, repo, run_id, names).await
     }
     async fn rerun_failed_jobs(&self, repo: &RepoName, _: &str, run_id: u64) -> Result<()> {
         Installation::rerun_failed_jobs(self, repo, run_id).await
