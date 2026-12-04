@@ -344,7 +344,7 @@ impl Installation {
             s if s.is_success() => Ok(()),
             StatusCode::FORBIDDEN => bail!(
                 "GitHub refused to run the failed jobs again: {}",
-                self.why_actions_refused(&res.body).await?
+                self.why_actions_refused(&res.body).await
             ),
             s => bail!("POST {path}: {s} {}", res.body),
         }
@@ -369,19 +369,23 @@ impl Installation {
 
     /// Why GitHub refused an Actions write, from what the App requests and what this
     /// installation accepted: only a request the installation has yet to accept is the account
-    /// owner's to accept.
-    async fn why_actions_refused(&self, refusal: &Value) -> Result<String> {
-        let requested = self.get_as_app("/app").await?;
-        if requested["permissions"]["actions"] != "write" {
-            return Ok("the GitHub App does not request the `actions: write` permission; the App's owner adds it to the App's permissions on GitHub".into());
+    /// owner's to accept. Without `actions: write` no rerun can pass, whatever else GitHub said;
+    /// with it, or when the permissions cannot be read, GitHub's own answer says why.
+    async fn why_actions_refused(&self, refusal: &Value) -> String {
+        let permission = |path: String| async move {
+            let read = self.get_as_app(&path).await;
+            read.map(|v| v["permissions"]["actions"] == "write")
+        };
+        match permission("/app".into()).await {
+            Ok(false) => return "the GitHub App does not request the `actions: write` permission; the App's owner adds it to the App's permissions on GitHub".into(),
+            Ok(true) => {}
+            Err(e) => return format!("{refusal} (reading the App's permissions failed: {e:#})"),
         }
-        let installed = self
-            .get_as_app(&format!("/app/installations/{}", self.id))
-            .await?;
-        Ok(match installed["permissions"]["actions"] == "write" {
-            false => "the GitHub App's request for the `actions: write` permission is pending; the account's owner accepts it on GitHub".into(),
-            true => format!("{refusal}"),
-        })
+        match permission(format!("/app/installations/{}", self.id)).await {
+            Ok(false) => "the GitHub App's request for the `actions: write` permission is pending; the account's owner accepts it on GitHub".into(),
+            Ok(true) => format!("{refusal}"),
+            Err(e) => format!("{refusal} (reading the installation's permissions failed: {e:#})"),
+        }
     }
 
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
@@ -1306,6 +1310,9 @@ mod tests {
             // Refused while the App does not request it.
             (403, "", REFUSED),
             (200, "", r#"{"permissions":{"checks":"write"}}"#),
+            // Refused, and the App's permissions could not be read.
+            (403, "", REFUSED),
+            (500, "", "{}"),
         ])
         .await;
         let repo = RepoName::parse("o/r").unwrap();
@@ -1341,6 +1348,16 @@ mod tests {
             "{unrequested}"
         );
         assert!(!unrequested.contains("accepts"), "{unrequested}");
+        let unread = gh
+            .rerun_failed_jobs(&repo, 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            unread.contains("Resource not accessible by integration")
+                && unread.contains("reading the App's permissions failed"),
+            "{unread}"
+        );
     }
 
     #[tokio::test]

@@ -1189,7 +1189,9 @@ impl Bench<'_> {
 impl Job<'_> {
     /// Has a panel of fresh agents check each finding that only the reviewer's word shows, and keeps
     /// their votes: what the reviewer wrote of votes counts for nothing. Panels sit together, up to
-    /// `SEATS_AT_ONCE` agents at a time, so a review with many findings takes about as long as one.
+    /// `SEATS_AT_ONCE` agents at a time, and all of them within one agent's timeout: an agent still
+    /// at work when it ends abstains, as one that ran out of its own time does, so the review posts
+    /// within the job's time however many findings it has.
     async fn verify_findings(
         &self,
         base: &str,
@@ -1205,6 +1207,8 @@ impl Job<'_> {
         } = *self;
         let bench = self.bench();
         let panel = Panel::FINDING;
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(spec.resolver.timeout_secs);
         let mut wanted = Vec::new();
         for (i, f) in findings.iter_mut().enumerate() {
             f.verified = None;
@@ -1231,7 +1235,9 @@ impl Job<'_> {
                                     claim,
                                     transcript: &transcript,
                                 };
-                                resolver.verify(req).await
+                                tokio::time::timeout_at(deadline, resolver.verify(req))
+                                    .await
+                                    .map_err(|_| anyhow!("the panels ran out of time"))?
                             }
                         })
                         .await
@@ -1825,6 +1831,104 @@ mod tests {
             verified,
             ["f1: 3 of 3 hold", "f2: 0 of 3 hold", "f3: 3 of 3 hold"]
         );
+    }
+
+    /// A verifier that never answers.
+    struct Stalled;
+
+    #[async_trait::async_trait]
+    impl Resolver for Stalled {
+        fn name(&self) -> String {
+            "stalled".into()
+        }
+        async fn resolve(&self, _: ResolveRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn fix(&self, _: FixRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn review(&self, _: ReviewRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn question(&self, _: QuestionRequest<'_>) -> Result<Resolution> {
+            unreachable!()
+        }
+        async fn verify(&self, _: VerifyRequest<'_>) -> Result<Resolution> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn every_panel_ends_within_one_agents_timeout_however_many_findings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-q"]);
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        git(&dir, &["add", "."]);
+        git(
+            &dir,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-qm",
+                "a",
+            ],
+        );
+        let head = git(&dir, &["rev-parse", "HEAD"]);
+        let spec: JobSpec = serde_json::from_value(serde_json::json!({
+            "repo": "o/r", "clone_url": "", "token": "", "head_ref": "refs/heads/x",
+            "head_sha": head, "trunk": "main", "trunk_sha": head, "pr_title": "t",
+            "pr_body": "", "verify": [],
+            "resolver": { "model": "m", "effort": "e", "timeout_secs": 1, "max_turns": 1, "api": null },
+        }))
+        .unwrap();
+        // More panels than sit at once: a second batch starts after the first runs out of time.
+        let many = SEATS_AT_ONCE / usize::from(Panel::FINDING.seats) + 1;
+        let findings: Vec<serde_json::Value> = (1..=many)
+            .map(|n| {
+                serde_json::json!({
+                    "id": format!("f{n}"), "kind": "security", "title": "t", "confidence": 90,
+                    "lean": "change", "finding": "It is logged.",
+                })
+            })
+            .collect();
+        let review: ReviewOutput =
+            serde_json::from_value(serde_json::json!({ "summary": "s", "findings": findings }))
+                .unwrap();
+        let mut findings = review.findings;
+        let mut events = Vec::new();
+        let out = tmp.path().join("out");
+        let job = Job {
+            spec: &spec,
+            git: Git,
+            resolver: &Stalled,
+            checks: Verify::None,
+            dir: &dir,
+            out: &out,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            job.verify_findings("base", Depth::Standard, &mut findings, &mut events),
+        )
+        .await
+        .expect("the panels end with the agent's timeout")
+        .unwrap();
+
+        for f in &findings {
+            let verified = f.verified.as_ref().unwrap();
+            assert!(!verified.upheld());
+            assert!(
+                verified
+                    .votes
+                    .iter()
+                    .all(|v| v.verdict == Verdict::Abstained && v.why.contains("ran out of time")),
+                "{verified:?}"
+            );
+        }
     }
 
     #[test]
