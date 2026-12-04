@@ -19,7 +19,7 @@ use mergepatrol_executor::protocol::{
 use mergepatrol_github::setup::Verdict as ReviewVerdict;
 use mergepatrol_github::{App, CodeOwners, Installation, PullRequest, ReviewThread, ThreadComment};
 use mergepatrol_resolver::withdraws;
-use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, ReviewStore};
+use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, Store};
 use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
@@ -270,7 +270,7 @@ fn refused(pr: &PullRequest) -> Option<String> {
 }
 
 async fn recover_conclusion(
-    store: &dyn ReviewStore,
+    store: &dyn Store,
     review: &ReviewRecord,
     result: Result<()>,
 ) -> Result<()> {
@@ -299,34 +299,50 @@ async fn retry_setup(ctx: &Ctx, review: &ReviewRecord, error: &anyhow::Error) ->
     .await
 }
 
+/// A review that hit `error` outside the PR runs again later while it has attempts left, and
+/// otherwise ends failed. A failed end is logged on the PR, as `conclude` logs one: the event a
+/// PR's need is keyed on, so a retry that fails again is a new need.
 async fn retry_after_error(
-    store: &dyn ReviewStore,
+    store: &dyn Store,
     review: &ReviewRecord,
     error: &anyhow::Error,
     summary: &str,
 ) -> Result<()> {
     let error = format!("{error:#}");
     if review.attempts + 1 < ATTEMPTS && !error.starts_with(NO_KEY) {
-        store
+        return store
             .retry_review(review.id, review.claim, &error, RETRY_AFTER)
-            .await?;
-    } else {
-        store
-            .finish_review(
-                review.id,
-                review.claim,
-                &ReviewDone {
-                    refused: false,
-                    status: ReviewStatus::Failed,
-                    error: Some(error.clone()),
-                    summary: summary.into(),
-                    findings: Vec::new(),
-                    asked: Vec::new(),
-                },
-            )
-            .await?;
+            .await;
     }
-    Ok(())
+    let done = ReviewDone {
+        refused: false,
+        status: ReviewStatus::Failed,
+        error: Some(error),
+        summary: summary.into(),
+        findings: Vec::new(),
+        asked: Vec::new(),
+    };
+    if !store.finish_review(review.id, review.claim, &done).await? {
+        return Ok(());
+    }
+    let lanes = store
+        .repo_lanes(review.installation_id, &review.repo)
+        .await?;
+    let Some((trunk, _)) = lanes.into_iter().find(|(_, lane)| {
+        lane.entries
+            .iter()
+            .any(|e| e.prs().contains(&review.number))
+    }) else {
+        // Out of the queue, the PR has no hold for the failure to begin.
+        return Ok(());
+    };
+    let key = LaneKey {
+        installation_id: review.installation_id,
+        repo: review.repo.clone(),
+        trunk,
+    };
+    let (kind, message) = ended(&done);
+    store.record(&key, review.number, kind, &message).await
 }
 
 /// The PR as GitHub has it now, if it is still the one the review is of: the head it reviewed,
@@ -1290,6 +1306,7 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 mod tests {
     use super::*;
     use mergepatrol_core::{Bar, Kind};
+    use mergepatrol_store::ReviewStore;
 
     #[test]
     fn a_pr_too_large_for_one_reviewer_is_refused_before_any_agent_runs() {
@@ -1383,6 +1400,27 @@ mod tests {
             .start_review(1, &repo, 7, "head", None, None)
             .await
             .unwrap();
+        // Queued, so its failure begins a hold whose need is keyed on the event it logs.
+        let key = LaneKey {
+            installation_id: 1,
+            repo: repo.clone(),
+            trunk: "main".into(),
+        };
+        let entry = mergepatrol_core::Entry {
+            number: 7,
+            priority: false,
+            state: mergepatrol_core::EntryState::Waiting,
+            summary: Default::default(),
+            layers: Vec::new(),
+            heads: Vec::new(),
+            recheck: None,
+            labeled: Vec::new(),
+        };
+        let lane = mergepatrol_core::Lane {
+            entries: vec![entry],
+            ..Default::default()
+        };
+        store.save_lane(&key, &lane).await.unwrap();
         let mut finding = review(1, true, None).findings.remove(0);
         finding.finding.evidence.as_mut().unwrap().output = "before\0after".into();
         let done = ReviewDone {
@@ -1423,6 +1461,12 @@ mod tests {
                 assert!(saved.findings.is_empty());
                 assert!(store.claim_review(STALE).await.unwrap().is_none());
             }
+            let failures = store.events(1, &repo, Some(7), 10).await.unwrap();
+            let logged = failures
+                .iter()
+                .filter(|e| e.kind == "review-failed")
+                .count();
+            assert_eq!(logged, usize::from(attempt + 1 == ATTEMPTS));
         }
     }
 
