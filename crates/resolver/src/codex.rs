@@ -75,12 +75,23 @@ impl CodexResolver {
     }
 
     async fn run(&self, workdir: &Path, prompt: String, transcript: &Path) -> Result<Resolution> {
+        self.run_within(workdir, prompt, transcript, self.timeout)
+            .await
+    }
+
+    async fn run_within(
+        &self,
+        workdir: &Path,
+        prompt: String,
+        transcript: &Path,
+        timeout: Duration,
+    ) -> Result<Resolution> {
         let cmd = self.command(workdir, prompt)?;
         let mut run = Run::default();
         let ended = cli::stream(
             cmd,
             "codex",
-            self.timeout,
+            timeout,
             transcript,
             |event| run.on(event, self.max_turns),
             |_| {},
@@ -218,7 +229,8 @@ impl Resolver for CodexResolver {
     }
 
     async fn verify(&self, req: VerifyRequest<'_>) -> Result<Resolution> {
-        self.run(req.workdir, verify_prompt(&req), req.transcript)
+        let timeout = req.within.min(self.timeout);
+        self.run_within(req.workdir, verify_prompt(&req), req.transcript, timeout)
             .await
     }
 }

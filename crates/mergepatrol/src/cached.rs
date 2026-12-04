@@ -10,8 +10,8 @@ use anyhow::Result;
 use async_trait::async_trait;
 use mergepatrol_core::{CheckFailure, ConfigText, LabelSpec, Labels, PrNumber, RepoName};
 use mergepatrol_github::{
-    BranchMerge, BranchRules, CheckListing, Checks, Installation, MergeOutcome, PullRequest,
-    RepoSnapshot, SnapshotParts, queued,
+    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, Installation, MergeOutcome,
+    PullRequest, RepoSnapshot, SnapshotParts, queued,
 };
 use mergepatrol_store::{BRANCH_RULES, Change, PrWrite, RepoReads, Store};
 use serde::Serialize;
@@ -403,6 +403,14 @@ impl GitHub for Cached<'_> {
         names: &[String],
     ) -> Result<Vec<CheckFailure>> {
         GitHub::check_failures(self.gh, repo, sha, names).await
+    }
+    async fn failed_jobs(
+        &self,
+        repo: &RepoName,
+        run_id: u64,
+        names: &[String],
+    ) -> Result<Vec<FailedJob>> {
+        GitHub::failed_jobs(self.gh, repo, run_id, names).await
     }
     async fn rerun_failed_jobs(&self, repo: &RepoName, sha: &str, run_id: u64) -> Result<()> {
         let rerun = GitHub::rerun_failed_jobs(self.gh, repo, sha, run_id).await;

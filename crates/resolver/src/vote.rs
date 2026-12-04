@@ -123,6 +123,7 @@ mod tests {
             pr_title: "t",
             claim: &c,
             transcript: Path::new("t"),
+            within: std::time::Duration::from_secs(1),
         });
         assert!(p.contains(&c));
         assert!(p.contains("git diff abc..HEAD"));

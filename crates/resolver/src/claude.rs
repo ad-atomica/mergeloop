@@ -88,12 +88,24 @@ impl ClaudeResolver {
         access: Access,
         transcript_path: &Path,
     ) -> Result<Resolution> {
+        self.run_within(workdir, prompt, access, transcript_path, self.timeout)
+            .await
+    }
+
+    async fn run_within(
+        &self,
+        workdir: &Path,
+        prompt: String,
+        access: Access,
+        transcript_path: &Path,
+        timeout: Duration,
+    ) -> Result<Resolution> {
         let cmd = self.command(workdir, prompt, access)?;
         let mut run = Run::default();
         let ended = cli::stream(
             cmd,
             "claude",
-            self.timeout,
+            timeout,
             transcript_path,
             |event| run.on(event, self.max_turns),
             |_| {},
@@ -254,7 +266,8 @@ impl Resolver for ClaudeResolver {
 
     async fn verify(&self, req: VerifyRequest<'_>) -> Result<Resolution> {
         let prompt = verify_prompt(&req);
-        self.run(req.workdir, prompt, Access::Read, req.transcript)
+        let timeout = req.within.min(self.timeout);
+        self.run_within(req.workdir, prompt, Access::Read, req.transcript, timeout)
             .await
     }
 }
