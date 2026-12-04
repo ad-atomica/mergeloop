@@ -220,6 +220,7 @@ mod tests {
     /// Review `id` of PR `number`.
     fn review(id: i64, number: u64, status: ReviewStatus, findings: Vec<Judged>) -> ReviewRecord {
         ReviewRecord {
+            refused: false,
             id,
             installation_id: 1,
             repo: RepoName::parse("o/r").unwrap(),
@@ -345,6 +346,7 @@ mod tests {
     #[test]
     fn a_review_after_the_pr_passed_counts_for_nothing() {
         let asked = ReviewRecord {
+            refused: false,
             answered_by: Some("mona".into()),
             ..review(
                 2,
@@ -355,6 +357,7 @@ mod tests {
         };
         // A rebase carries the approval to a new head, findings and all.
         let carried = ReviewRecord {
+            refused: false,
             id: 3,
             head_sha: "rebased".into(),
             ..asked.clone()
@@ -394,6 +397,7 @@ mod tests {
     #[test]
     fn people_are_counted_by_the_prs_they_were_asked_about_and_how_long_they_took() {
         let answered = |id, number, secs| ReviewRecord {
+            refused: false,
             answered_by: Some("mona".into()),
             waited_secs: Some(secs),
             ..review(id, number, Approved, Vec::new())

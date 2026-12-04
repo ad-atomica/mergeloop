@@ -316,6 +316,7 @@ async fn retry_after_error(
                 review.id,
                 review.claim,
                 &ReviewDone {
+                    refused: false,
                     status: ReviewStatus::Failed,
                     error: Some(error.clone()),
                     summary: summary.into(),
@@ -611,6 +612,7 @@ async fn judge(
         _ => Vec::new(),
     };
     Ok(ReviewDone {
+        refused: refused(pr).is_some(),
         status,
         error,
         summary,
@@ -1063,6 +1065,13 @@ fn cleared_note(f: &Finding) -> String {
 /// whatever the agent wrote.
 fn review_body(mention: &str, repo: &RepoName, number: PrNumber, done: &ReviewDone) -> String {
     let mut body = String::from("**MergeLoop's review**");
+    if let Some(why) = done.error.as_ref().filter(|_| done.refused) {
+        body.push_str(&format!(
+            "\n\nThe agent does not review this PR: {}\n\nA human reviews it instead: approve it, or request changes, here on GitHub.",
+            clip(why, TEXT_CHARS)
+        ));
+        return body;
+    }
     if let Some(why) = &done.error {
         body.push_str(&format!(
             "\n\nThe agent could not review this PR: {}\n\nIts author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead: approve it, or request changes, here on GitHub.",
@@ -1329,6 +1338,7 @@ mod tests {
             also_at: Vec::new(),
         };
         ReviewRecord {
+            refused: false,
             since_head: None,
             diff_id: None,
             claim: 0,
@@ -1376,6 +1386,7 @@ mod tests {
         let mut finding = review(1, true, None).findings.remove(0);
         finding.finding.evidence.as_mut().unwrap().output = "before\0after".into();
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Changes,
             error: None,
             summary: "Review completed".into(),
@@ -1590,6 +1601,7 @@ mod tests {
         f.finding.verified = Some(Panel::FINDING.verdict(down));
         f.sent_back = false;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Approved,
             error: None,
             summary: String::new(),
@@ -1613,6 +1625,7 @@ mod tests {
         old.lean = Lean::PreExisting;
         let findings = ReviewSettings::default().judge(vec![old.clone()]);
         let done = ReviewDone {
+            refused: false,
             status: review_status(&findings, false),
             error: None,
             summary: String::new(),
@@ -1692,6 +1705,7 @@ mod tests {
         let mut cleared = f.clone();
         cleared.sent_back = false;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Changes,
             error: None,
             summary: huge.clone(),
@@ -1705,6 +1719,7 @@ mod tests {
                 <= BODY_CHARS
         );
         let failed = ReviewDone {
+            refused: false,
             error: Some(huge),
             ..done
         };

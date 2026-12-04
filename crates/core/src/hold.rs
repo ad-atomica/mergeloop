@@ -168,7 +168,7 @@ impl fmt::Display for Hold {
                 f.write_str("the agent's review asks a human, in its threads on GitHub, about what it was not sure of")
             }
             Hold::ReviewFailed => f.write_str(
-                "the agent's review failed, and `get_agent_review` says why: the PR's author can retry it with `retry_agent_review`, or a human reviews the PR on GitHub instead, approving it or requesting changes",
+                "the agent's review failed, and `get_agent_review` says why: unless it `refused` the PR, its author can retry it with `retry_agent_review`, or a human reviews the PR on GitHub instead, approving it or requesting changes",
             ),
             Hold::ReviewChanges => f.write_str(
                 "its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again",

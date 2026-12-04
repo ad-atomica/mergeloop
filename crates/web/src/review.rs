@@ -21,7 +21,7 @@ use crate::{ApiError, AppState};
 const AUTHOR_REVIEW_RETRIES: u32 = 3;
 
 fn retryable_author_review(review: &ReviewRecord, head: &str) -> bool {
-    review.head_sha == head && review.status == ReviewStatus::Failed
+    review.head_sha == head && review.status == ReviewStatus::Failed && !review.refused
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -315,6 +315,9 @@ pub struct AgentReviewView {
     pub head_sha: String,
     /// Why the agent could not review: a human reviews the whole PR instead.
     pub error: Option<String>,
+    /// The agent does not review this PR at all, as `error` says: retrying gives the same answer,
+    /// so it is split into smaller PRs or a human reviews it.
+    pub refused: bool,
     pub summary: String,
     /// What the agent asks about first, then what it sent back to the author, then the rest.
     pub findings: Vec<FindingView>,
@@ -591,6 +594,7 @@ impl From<ReviewRecord> for AgentReviewView {
             status: r.status.into(),
             head_sha: r.head_sha,
             error: r.error,
+            refused: r.refused,
             summary: r.summary,
             findings: findings
                 .into_iter()
@@ -670,7 +674,7 @@ pub(crate) async fn retry_agent_review(
     };
     if !retryable_author_review(&review, &head) {
         return Err(ApiError::bad_request(
-            "The current review is not a failed review.",
+            "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
         ));
     }
     if !app
@@ -798,6 +802,7 @@ mod tests {
 
     fn record(findings: Vec<Judged>, answers: BTreeMap<String, Answer>) -> ReviewRecord {
         ReviewRecord {
+            refused: false,
             since_head: None,
             diff_id: None,
             claim: 0,
@@ -833,6 +838,10 @@ mod tests {
         review.status = ReviewStatus::Asks;
         assert!(!retryable_author_review(&review, "h"));
         review.status = ReviewStatus::Approved;
+        assert!(!retryable_author_review(&review, "h"));
+        // A refusal gives the same answer however often it runs.
+        review.status = ReviewStatus::Failed;
+        review.refused = true;
         assert!(!retryable_author_review(&review, "h"));
     }
 
