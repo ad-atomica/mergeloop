@@ -207,6 +207,11 @@ impl PullRequest {
         self.review_decision() == Some("REVIEW_REQUIRED")
     }
 
+    /// How many files it changes against its base.
+    pub fn changed_files(&self) -> u64 {
+        self.details.changed_files
+    }
+
     /// Whether `login` opened the PR. GitHub's logins ignore case.
     pub fn authored_by(&self, login: &str) -> bool {
         self.details

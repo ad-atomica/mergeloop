@@ -37,6 +37,10 @@ const STALE: Duration = Duration::from_secs(45 * 60);
 /// How many runs may fail on errors outside the PR before a human reviews it instead.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(60);
+/// The most files a PR may change for the agent to review it. One reviewer reads every changed
+/// file and the code it needs around each within its turns, and past this many its turns or
+/// time run out before it answers, on every attempt: such a PR is split, or a person reviews it.
+const FILES_MAX: u64 = 150;
 /// How many reviews in a row may send findings back to the author before the next asks a human
 /// about them instead: the author and the agent disagree, or the fix keeps missing.
 const ROUNDS: usize = 3;
@@ -224,20 +228,20 @@ impl Reviewing<'_> {
     /// the PR, and drops it if the PR was pushed to before the agent was done.
     pub(crate) async fn review(&self, ctx: &Ctx) -> Result<()> {
         let r = self.record;
-        let found = match self.pr.is_cross_repository {
-            // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
-            true => Err("The agent does not review PRs from forks.".to_owned()),
-            false => match self.run(ctx).await {
+        // A refusal is the PR's own: running again gives the same answer.
+        let (found, retried) = match refused(self.pr) {
+            Some(why) => (Err(why), false),
+            None => match self.run(ctx).await {
                 // The new head gets a review of its own.
                 Err(e) if Outdated::caused(&e) => {
                     return ctx.store.stale_review(r.id, r.claim).await;
                 }
-                found => found.map_err(|e| format!("{e:#}")),
+                found => (found.map_err(|e| format!("{e:#}")), true),
             },
         };
         let output = match found {
             Ok(output) => Ok(output),
-            Err(why) if r.attempts + 1 < ATTEMPTS && !why.starts_with(NO_KEY) => {
+            Err(why) if retried && r.attempts + 1 < ATTEMPTS && !why.starts_with(NO_KEY) => {
                 ctx.store
                     .retry_review(r.id, r.claim, &why, RETRY_AFTER)
                     .await?;
@@ -246,6 +250,22 @@ impl Reviewing<'_> {
             Err(why) => Err(why),
         };
         recover_conclusion(ctx.store.as_ref(), r, self.conclude(ctx, output).await).await
+    }
+}
+
+/// Why the agent does not review `pr` at all, if it does not.
+fn refused(pr: &PullRequest) -> Option<String> {
+    let changed = pr.changed_files();
+    if pr.is_cross_repository {
+        // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
+        Some("The agent does not review PRs from forks.".to_owned())
+    } else if changed > FILES_MAX {
+        Some(format!(
+            "The PR changes {changed} files, more than the agent reviews ({FILES_MAX}): split it \
+             into smaller PRs, or have a person review it."
+        ))
+    } else {
+        None
     }
 }
 
@@ -1261,6 +1281,26 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 mod tests {
     use super::*;
     use mergepatrol_core::{Bar, Kind};
+
+    #[test]
+    fn a_pr_too_large_for_one_reviewer_is_refused_before_any_agent_runs() {
+        let pr = |changed: u64, fork: bool| -> PullRequest {
+            serde_json::from_value(serde_json::json!({
+                "number": 1, "state": "OPEN", "title": "t", "body": "", "isDraft": false,
+                "isCrossRepository": fork, "reviewDecision": null, "baseRefName": "main",
+                "headRefName": "b", "headRefOid": "h", "stack": null,
+                "labels": { "nodes": [] }, "files": { "nodes": [] },
+                "url": "u", "createdAt": "c", "additions": 0, "deletions": 0,
+                "changedFiles": changed, "author": null, "latestOpinionatedReviews": { "nodes": [] },
+                "reviewRequests": { "nodes": [] }, "commits": { "nodes": [] },
+            }))
+            .unwrap()
+        };
+        assert_eq!(refused(&pr(FILES_MAX, false)), None);
+        let why = refused(&pr(914, false)).unwrap();
+        assert!(why.contains("changes 914 files"), "{why}");
+        assert!(refused(&pr(1, true)).unwrap().contains("forks"));
+    }
 
     fn review(id: i64, sent_back: bool, answered_by: Option<&str>) -> ReviewRecord {
         let finding = Finding {
