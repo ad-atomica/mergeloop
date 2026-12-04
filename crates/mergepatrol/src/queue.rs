@@ -123,10 +123,22 @@ pub struct Flakes {
 impl Flakes {
     fn ran_again(&self, key: &LaneKey, prs: &[PrNumber], sha: &str, jobs: Vec<FailedJob>) {
         let at = (key.clone(), sha.to_owned());
-        self.reran.lock().insert(at, (prs.to_vec(), jobs));
+        let mut reran = self.reran.lock();
+        let (known_prs, known_jobs) = reran.entry(at).or_default();
+        known_prs.extend(
+            prs.iter()
+                .filter(|n| !known_prs.contains(n))
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        for job in jobs {
+            if !known_jobs.iter().any(|known| known.url == job.url) {
+                known_jobs.push(job);
+            }
+        }
     }
 
-    /// The jobs that ran again on `sha`, until `reported` forgets them.
+    /// The jobs that ran again on `sha`, from every rerun of it, until `reported` forgets them.
     fn reran(&self, key: &LaneKey, sha: &str) -> Option<Reran> {
         self.reran
             .lock()
@@ -4926,10 +4938,16 @@ mod tests {
         let (main, next) = (lane("main"), lane("next"));
         let job = |name: &str| FailedJob {
             name: name.into(),
-            url: "u".into(),
+            url: name.into(),
             cause: mergepatrol_github::JobFailure::Step("s".into()),
         };
         let flakes = Flakes::default();
+        // Reruns of one commit, as its workflows fail one after another, add up.
+        flakes.ran_again(&main, &[1], "a", vec![job("test")]);
+        flakes.ran_again(&main, &[1, 3], "a", vec![job("e2e")]);
+        let (prs, jobs) = flakes.reran(&main, "a").unwrap();
+        assert_eq!((prs, jobs.len()), (vec![1, 3], 2));
+        flakes.reported(&main, "a");
         // One commit queued on two lanes keeps each lane's PRs.
         flakes.ran_again(&main, &[1], "a", vec![job("test")]);
         flakes.ran_again(&next, &[2], "a", vec![job("lint")]);

@@ -1234,10 +1234,10 @@ impl Job<'_> {
                                     pr_title: &spec.pr_title,
                                     claim,
                                     transcript: &transcript,
+                                    within: deadline
+                                        .saturating_duration_since(tokio::time::Instant::now()),
                                 };
-                                tokio::time::timeout_at(deadline, resolver.verify(req))
-                                    .await
-                                    .map_err(|_| anyhow!("the panels ran out of time"))?
+                                resolver.verify(req).await
                             }
                         })
                         .await
@@ -1833,7 +1833,7 @@ mod tests {
         );
     }
 
-    /// A verifier that never answers.
+    /// A verifier that never answers: it ends as timed out when its time is up, as a resolver does.
     struct Stalled;
 
     #[async_trait::async_trait]
@@ -1853,8 +1853,14 @@ mod tests {
         async fn question(&self, _: QuestionRequest<'_>) -> Result<Resolution> {
             unreachable!()
         }
-        async fn verify(&self, _: VerifyRequest<'_>) -> Result<Resolution> {
-            std::future::pending().await
+        async fn verify(&self, req: VerifyRequest<'_>) -> Result<Resolution> {
+            tokio::time::sleep(req.within).await;
+            Ok(Resolution {
+                turns: 3,
+                cost_usd: Some(0.2),
+                outcome: Outcome::TimedOut("ran out of time".into()),
+                text: String::new(),
+            })
         }
     }
 
