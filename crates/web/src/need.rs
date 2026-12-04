@@ -386,12 +386,14 @@ fn need_id(need: &Need, exit: Option<&ExitRecord>, began: Option<&EventRecord>) 
 
 /// The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
 /// shows as the review ends (`Entry::with_review`), before the queue logs it held: its review's
-/// end began it. Any other began as the queue logged it held.
+/// end began it, whichever way it ended, as a human who answers a review that asked them, by
+/// asking for changes, sends it back without a review of its own. Any other hold began as the
+/// queue logged it held.
 fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventRecord> {
-    let review = match hold.reason {
-        HoldReasonView::ReviewChanges => Some("review-sent-back"),
-        HoldReasonView::ReviewAsks => Some("review-asks"),
-        HoldReasonView::ReviewFailed => Some("review-failed"),
+    let of_review = match hold.reason {
+        HoldReasonView::ReviewChanges
+        | HoldReasonView::ReviewAsks
+        | HoldReasonView::ReviewFailed => true,
         HoldReasonView::UnresolvedThreads
         | HoldReasonView::Reviewing
         | HoldReasonView::Draft
@@ -404,13 +406,16 @@ fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventReco
         | HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
         | HoldReasonView::PrepChecks
-        | HoldReasonView::PrepFixing => None,
+        | HoldReasonView::PrepFixing => false,
     };
-    events.iter().find(|e| match review {
-        Some(kind) => e.kind == kind,
-        None => e.kind == "held" && e.message == hold.message,
+    events.iter().find(|e| match of_review {
+        true => REVIEW_ENDS.contains(&e.kind.as_str()),
+        false => e.kind == "held" && e.message == hold.message,
     })
 }
+
+/// How the agent's review ends, as `review::ended` logs it.
+const REVIEW_ENDS: [&str; 3] = ["review-sent-back", "review-asks", "review-failed"];
 
 /// What the agent does about the need.
 fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
@@ -772,6 +777,41 @@ mod tests {
             Reader::Agent,
         );
         assert_ne!(again.id, first.id);
+    }
+
+    #[test]
+    fn a_human_who_sends_back_a_review_that_asked_them_makes_a_new_need() {
+        let with = |reason| status(held(reason, None));
+        let sent_back = [logged(
+            "00:00",
+            "review-sent-back",
+            "sent 1 of 1 things back",
+        )];
+        let first = super::view(
+            with(HoldReasonView::ReviewChanges),
+            None,
+            &sent_back,
+            None,
+            None,
+            None,
+            Reader::Agent,
+        );
+        // The next review asks a human, who asks for changes: no review sends it back.
+        let asked = [
+            logged("01:00", "review-asks", "asks a human about 1 of 1 things"),
+            sent_back[0].clone(),
+        ];
+        let answered = super::view(
+            with(HoldReasonView::ReviewChanges),
+            None,
+            &asked,
+            None,
+            None,
+            Some(&first.id),
+            Reader::Agent,
+        );
+        assert_eq!(answered.needs, NeedKind::Threads);
+        assert_ne!(answered.id, first.id);
     }
 
     #[test]
