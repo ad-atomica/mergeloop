@@ -18,7 +18,8 @@ use ts_rs::TS;
 use crate::api::repo_name;
 use crate::auth::{Caller, hash};
 use crate::v1::{
-    HoldReasonView, PullStateView, QueueStateView, RepoStateView, RepoStatusView, SwitchView,
+    HoldReasonView, HoldView, PullStateView, QueueStateView, RepoStateView, RepoStatusView,
+    SwitchView,
 };
 use crate::{ApiError, AppState};
 
@@ -144,6 +145,9 @@ pub(crate) async fn next_need(
     }
 }
 
+/// The PR's newest events read for the one that began its need.
+const EVENTS_READ: u32 = 50;
+
 async fn read(
     app: &AppState,
     id: u64,
@@ -158,7 +162,14 @@ async fn read(
         .remove(0);
     let exits = app.store.last_exits(id, repo, &[number]).await?;
     let exit = exits.iter().find(|e| e.pr == number);
-    let newest = app.store.events(id, repo, Some(number), 1).await?;
+    // A stack's hold is on a layer, whose review logs its events on that layer alone.
+    let held = status
+        .queue
+        .as_ref()
+        .and_then(|q| q.hold.as_ref())
+        .and_then(|h| h.layer)
+        .map_or(number, u64::from);
+    let events = app.store.events(id, repo, Some(held), EVENTS_READ).await?;
     let enqueued = app.store.last_enqueued(id, repo, number).await?;
     // Only an ejection out of the queue is told against the PR's head.
     let judged = exit
@@ -186,7 +197,7 @@ async fn read(
     Ok(view(
         status,
         exit,
-        newest.first(),
+        &events,
         enqueued.as_deref(),
         head.as_deref(),
         after,
@@ -199,7 +210,7 @@ async fn read(
 fn view(
     status: PullStateView,
     exit: Option<&ExitRecord>,
-    newest: Option<&EventRecord>,
+    events: &[EventRecord],
     enqueued: Option<&str>,
     head: Option<&str>,
     after: Option<&str>,
@@ -225,7 +236,8 @@ fn view(
         },
         false => need(&status, exit),
     };
-    let mut id = need_id(&need, exit, newest);
+    let hold = status.queue.as_ref().and_then(|q| q.hold.as_ref());
+    let mut id = need_id(&need, exit, hold.and_then(|h| began(h, events)));
     // The agent saw it ejected, and runs `then`: it queues it again, and waits on that
     // until the queue takes it.
     let requeue = format!("{id}-q");
@@ -356,12 +368,14 @@ fn off(repo: &RepoStatusView) -> String {
     }
 }
 
-/// The need as it is now: a new event or a new hold makes it a new one, even of the same kind,
-/// as a review that sends findings back again after a push.
-fn need_id(need: &Need, exit: Option<&ExitRecord>, newest: Option<&EventRecord>) -> String {
-    let newest = newest.map(|e| format!("{}|{}|{}", e.at, e.kind, e.message));
+/// The need as it is now: a new hold, or a new start of the same hold, makes it a new one, as a
+/// review that sends findings back again after a push. Other events are none: an id keyed on
+/// them gives the same need anew, as when the queue logs its next hold before it saves the lane
+/// that holds it.
+fn need_id(need: &Need, exit: Option<&ExitRecord>, began: Option<&EventRecord>) -> String {
+    let began = began.map(|e| format!("{}|{}|{}", e.at, e.kind, e.message));
     let key = format!(
-        "{:?}|{:?}|{}|{:?}|{newest:?}",
+        "{:?}|{:?}|{}|{:?}|{began:?}",
         need.kind,
         need.layer,
         need.detail,
@@ -369,6 +383,39 @@ fn need_id(need: &Need, exit: Option<&ExitRecord>, newest: Option<&EventRecord>)
     );
     hash(&key)[..16].to_owned()
 }
+
+/// The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
+/// shows as the review ends (`Entry::with_review`), before the queue logs it held: its review's
+/// end began it, whichever way it ended, as a human who answers a review that asked them, by
+/// asking for changes, sends it back without a review of its own. Any other hold began as the
+/// queue logged it held.
+fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventRecord> {
+    let of_review = match hold.reason {
+        HoldReasonView::ReviewChanges
+        | HoldReasonView::ReviewAsks
+        | HoldReasonView::ReviewFailed => true,
+        HoldReasonView::UnresolvedThreads
+        | HoldReasonView::Reviewing
+        | HoldReasonView::Draft
+        | HoldReasonView::ReviewRequired
+        | HoldReasonView::ChangesRequested
+        | HoldReasonView::WorkflowApproval
+        | HoldReasonView::ForkEditsOff
+        | HoldReasonView::NoQueue
+        | HoldReasonView::NoSubscription
+        | HoldReasonView::FairUseLimit
+        | HoldReasonView::PrepRebasing
+        | HoldReasonView::PrepChecks
+        | HoldReasonView::PrepFixing => false,
+    };
+    events.iter().find(|e| match of_review {
+        true => REVIEW_ENDS.contains(&e.kind.as_str()),
+        false => e.kind == "held" && e.message == hold.message,
+    })
+}
+
+/// How the agent's review ends, as `review::ended` logs it.
+const REVIEW_ENDS: [&str; 3] = ["review-sent-back", "review-asks", "review-failed"];
 
 /// What the agent does about the need.
 fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
@@ -485,7 +532,7 @@ Leave each thread MergeLoop's review marked **For a human** to them: resolving i
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::v1::{EjectedView, HoldView, MergedView, QueueView};
+    use crate::v1::{EjectedView, MergedView, QueueView};
 
     /// The need as an agent that acts on GitHub itself reads it.
     fn view(
@@ -497,7 +544,8 @@ mod tests {
         let enqueued = newest
             .filter(|n| n.kind == "enqueued")
             .map(|n| n.at.as_str());
-        super::view(status, exit, newest, enqueued, None, after, Reader::Agent)
+        let events: Vec<EventRecord> = newest.into_iter().cloned().collect();
+        super::view(status, exit, &events, enqueued, None, after, Reader::Agent)
     }
 
     fn status(queue: Option<QueueView>) -> PullStateView {
@@ -669,16 +717,122 @@ mod tests {
         assert!(!v.brief.contains(".mergeloop/mergeloop.yml"), "{}", v.brief);
     }
 
+    fn logged(at: &str, kind: &str, message: &str) -> EventRecord {
+        EventRecord {
+            at: format!("2026-11-04T10:{at}.000Z"),
+            message: message.into(),
+            ..event(kind)
+        }
+    }
+
     #[test]
-    fn the_same_need_after_a_new_event_is_a_new_one() {
-        let threads = || status(held(HoldReasonView::ReviewChanges, None));
-        let first = view(threads(), None, Some(&event("review-sent-back")), None);
-        let again = view(threads(), None, Some(&event("review-sent-back")), None);
-        assert_eq!(first.id, again.id);
-        let pushed = view(threads(), None, Some(&event("head-moved")), None);
-        assert_ne!(first.id, pushed.id);
+    fn a_need_is_new_only_when_the_event_that_began_it_is() {
+        let threads = |message: &str| {
+            let mut queue = held(HoldReasonView::ReviewChanges, None);
+            queue.as_mut().unwrap().hold.as_mut().unwrap().message = message.into();
+            status(queue)
+        };
+        let sent_back = logged("00:00", "review-sent-back", "sent 1 of 4 things back");
+        let first = super::view(
+            threads("sent back"),
+            None,
+            std::slice::from_ref(&sent_back),
+            None,
+            None,
+            None,
+            Reader::Agent,
+        );
         assert_eq!(first.then, format!("mergeloop o/r#6 --after {}", first.id));
         assert_eq!(first.exit_code, 0);
+        // What the queue logs after it is no new need: its hold, a push, and the next hold,
+        // logged before the lane that holds it is saved.
+        let later = [
+            logged("01:00", "held", "the agent is resolving its conflict"),
+            logged("00:30", "head-moved", "the PR branch was pushed to"),
+            logged("00:17", "held", "sent back"),
+            sent_back.clone(),
+        ];
+        let seen = super::view(
+            threads("sent back"),
+            None,
+            &later,
+            None,
+            None,
+            Some(&first.id),
+            Reader::Agent,
+        );
+        assert_eq!(seen.id, first.id);
+        // A review that sends changes back again is.
+        let again = [
+            logged("02:00", "review-sent-back", "sent 1 of 2 things back"),
+            sent_back,
+        ];
+        let again = super::view(
+            threads("sent back"),
+            None,
+            &again,
+            None,
+            None,
+            Some(&first.id),
+            Reader::Agent,
+        );
+        assert_ne!(again.id, first.id);
+    }
+
+    #[test]
+    fn a_human_who_sends_back_a_review_that_asked_them_makes_a_new_need() {
+        let with = |reason| status(held(reason, None));
+        let sent_back = [logged(
+            "00:00",
+            "review-sent-back",
+            "sent 1 of 1 things back",
+        )];
+        let first = super::view(
+            with(HoldReasonView::ReviewChanges),
+            None,
+            &sent_back,
+            None,
+            None,
+            None,
+            Reader::Agent,
+        );
+        // The next review asks a human, who asks for changes: no review sends it back.
+        let asked = [
+            logged("01:00", "review-asks", "asks a human about 1 of 1 things"),
+            sent_back[0].clone(),
+        ];
+        let answered = super::view(
+            with(HoldReasonView::ReviewChanges),
+            None,
+            &asked,
+            None,
+            None,
+            Some(&first.id),
+            Reader::Agent,
+        );
+        assert_eq!(answered.needs, NeedKind::Threads);
+        assert_ne!(answered.id, first.id);
+    }
+
+    #[test]
+    fn a_held_need_begins_at_its_own_hold() {
+        let threads = || status(held(HoldReasonView::UnresolvedThreads, None));
+        let at_hold = [logged("00:00", "held", "the hold")];
+        let first = super::view(threads(), None, &at_hold, None, None, None, Reader::Agent);
+        let later = [logged("00:30", "head-moved", ""), at_hold[0].clone()];
+        let seen = super::view(threads(), None, &later, None, None, None, Reader::Agent);
+        assert_eq!(seen.id, first.id);
+        let held_again = [logged("01:00", "held", "the hold"), at_hold[0].clone()];
+        let again = super::view(
+            threads(),
+            None,
+            &held_again,
+            None,
+            None,
+            None,
+            Reader::Agent,
+        );
+        assert_ne!(again.id, first.id);
     }
 
     #[test]
@@ -743,7 +897,7 @@ mod tests {
             let v = super::view(
                 status(None),
                 Some(&ejected),
-                None,
+                &[],
                 None,
                 head,
                 None,
@@ -801,7 +955,7 @@ mod tests {
         let joining = super::view(
             status(None),
             Some(&previous),
-            Some(&held),
+            std::slice::from_ref(&held),
             Some("2026-11-04T10:05:00.000Z"),
             None,
             Some(&removed.id),
@@ -894,7 +1048,7 @@ mod tests {
                     let v = super::view(
                         status(held(reason, layer)),
                         None,
-                        None,
+                        &[],
                         None,
                         None,
                         None,
@@ -945,7 +1099,7 @@ mod tests {
             let v = super::view(
                 status(held(reason, Some(4))),
                 None,
-                None,
+                &[],
                 None,
                 None,
                 None,
@@ -975,7 +1129,7 @@ mod tests {
         let threads = super::view(
             status(held(HoldReasonView::UnresolvedThreads, None)),
             None,
-            None,
+            &[],
             None,
             None,
             None,
@@ -986,7 +1140,7 @@ mod tests {
         let human = super::view(
             status(held(HoldReasonView::ReviewRequired, None)),
             None,
-            None,
+            &[],
             None,
             None,
             None,
