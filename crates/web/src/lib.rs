@@ -1421,6 +1421,7 @@ mod tests {
             also_at: Vec::new(),
         };
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),

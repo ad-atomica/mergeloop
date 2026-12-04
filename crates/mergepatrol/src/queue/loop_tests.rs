@@ -1260,6 +1260,7 @@ impl ReviewStore for Mem {
             return Ok(r.clone());
         }
         let r = ReviewRecord {
+            refused: false,
             id: reviews.len() as i64 + 1,
             installation_id,
             repo: repo.clone(),
@@ -1325,6 +1326,7 @@ impl ReviewStore for Mem {
             .cloned();
         if let Some(r) = from {
             reviews.push(ReviewRecord {
+                refused: false,
                 id: r.id + 100,
                 head_sha: after.to_owned(),
                 since_head: match r.status {
@@ -1361,6 +1363,7 @@ impl ReviewStore for Mem {
         };
         let id = reviews.len() as i64 + 1;
         reviews.push(ReviewRecord {
+            refused: false,
             id,
             head_sha: after.to_owned(),
             since_head: None,

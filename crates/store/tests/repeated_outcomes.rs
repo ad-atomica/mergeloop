@@ -39,6 +39,7 @@ async fn finished(store: &PgStore, head: &str, asked: bool) -> i64 {
     }))
     .unwrap();
     let done = ReviewDone {
+        refused: false,
         status: if asked {
             ReviewStatus::Asks
         } else {

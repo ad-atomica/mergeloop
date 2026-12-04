@@ -15,7 +15,12 @@ head_sha: string,
 /**
  * Why the agent could not review: a human reviews the whole PR instead.
  */
-error: string | null, summary: string, 
+error: string | null, 
+/**
+ * The agent does not review this PR at all, as `error` says: retrying gives the same answer,
+ * so it is split into smaller PRs or a human reviews it.
+ */
+refused: boolean, summary: string, 
 /**
  * What the agent asks about first, then what it sent back to the author, then the rest.
  */

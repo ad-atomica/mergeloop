@@ -33,6 +33,8 @@ pub struct ReviewRecord {
     pub claim: i64,
     /// Why the agent could not review: a human reviews the whole PR.
     pub error: Option<String>,
+    /// The agent does not review this PR at all, so a retry gives the same answer.
+    pub refused: bool,
     pub attempts: u32,
     pub summary: String,
     pub findings: Vec<Judged>,
@@ -62,6 +64,8 @@ pub struct ReviewDone {
     /// `Asks`, `Changes` or `Approved`.
     pub status: ReviewStatus,
     pub error: Option<String>,
+    /// The agent does not review this PR at all: `error` says why.
+    pub refused: bool,
     pub summary: String,
     pub findings: Vec<Judged>,
     pub asked: Vec<String>,
@@ -230,7 +234,7 @@ pub trait ReviewStore: Send + Sync {
 /// A review's columns, for `concat!`: sqlx takes only literal SQL.
 macro_rules! columns {
     () => {
-        r#"id, installation_id, repo, number, head_sha, since_head, diff_id, status, claim, error, attempts,
+        r#"id, installation_id, repo, number, head_sha, since_head, diff_id, status, claim, error, refused, attempts,
     summary, findings, asked, answers, answered_by, note, questions,
     EXTRACT(EPOCH FROM answered_at - asked_at)::INT AS waited_secs,
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
@@ -252,6 +256,7 @@ fn record(row: &PgRow) -> Result<ReviewRecord> {
         status: ReviewStatus::parse(&status).with_context(|| format!("bad status {status:?}"))?,
         claim: row.get("claim"),
         error: row.get("error"),
+        refused: row.get("refused"),
         attempts: row.get::<i32, _>("attempts") as u32,
         summary: row.get("summary"),
         findings: serde_json::from_value(row.get("findings"))?,
@@ -486,7 +491,7 @@ impl ReviewStore for PgStore {
             "UPDATE agent_reviews
              SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
                  claimed_at = NULL, retry_at = NULL, updated_at = now()
-             WHERE id = $1 AND head_sha = $2 AND status = 'failed'
+             WHERE id = $1 AND head_sha = $2 AND status = 'failed' AND NOT refused
                AND author_attempts < $3",
         )
         .bind(id)
@@ -520,7 +525,7 @@ impl ReviewStore for PgStore {
     async fn finish_review(&self, id: i64, claim: i64, done: &ReviewDone) -> Result<bool> {
         let updated = sqlx::query(
             "UPDATE agent_reviews SET status = $2, error = $3, summary = $4, findings = $5,
-                 asked = $6, claimed_at = NULL, retry_at = NULL, updated_at = now(),
+                 asked = $6, refused = $8, claimed_at = NULL, retry_at = NULL, updated_at = now(),
                  asked_at = CASE WHEN $2 IN ('asks', 'failed') THEN now() END
              WHERE id = $1 AND status = 'running' AND claim = $7",
         )
@@ -531,6 +536,7 @@ impl ReviewStore for PgStore {
         .bind(serde_json::to_value(&done.findings)?)
         .bind(&done.asked)
         .bind(claim)
+        .bind(done.refused)
         .execute(&self.pool)
         .await?;
         Ok(updated.rows_affected() == 1)
@@ -909,6 +915,7 @@ mod tests {
 
     fn asks() -> ReviewDone {
         ReviewDone {
+            refused: false,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),
@@ -971,6 +978,7 @@ mod tests {
             .unwrap()
             .claim;
         let done = ReviewDone {
+            refused: false,
             status,
             error: None,
             summary: "s".into(),
@@ -1194,6 +1202,7 @@ mod tests {
             ..judged(id, false)
         };
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Changes,
             error: None,
             summary: "s".into(),
@@ -1272,6 +1281,7 @@ mod tests {
                 "running is not failed"
             );
             let failed = ReviewDone {
+                refused: false,
                 status: ReviewStatus::Failed,
                 error: Some("worker timeout".into()),
                 summary: String::new(),
@@ -1313,6 +1323,7 @@ mod tests {
             .unwrap();
         assert_eq!(claim.id, fresh.id);
         let approved = ReviewDone {
+            refused: false,
             status: ReviewStatus::Approved,
             error: None,
             summary: String::new(),
@@ -1395,6 +1406,7 @@ mod tests {
         assert_eq!(store.claim_review(stale).await.unwrap(), None, "taken once");
 
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),
@@ -1638,6 +1650,7 @@ mod tests {
             .unwrap()
             .claim;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Approved,
             error: None,
             summary: "s".into(),
@@ -1700,6 +1713,7 @@ mod tests {
             .unwrap()
             .claim;
         let done = ReviewDone {
+            refused: false,
             status: ReviewStatus::Approved,
             error: None,
             summary: "s".into(),
