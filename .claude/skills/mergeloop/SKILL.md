@@ -52,7 +52,7 @@ MergeLoop keeps one comment on each queued PR up to date, from the moment it joi
 - **Merged**: done. The queue labels are removed.
 - **Left the queue**: the label was removed, the PR was closed, or it was merged outside MergeLoop. Nothing is queued.
 
-If the automatic review itself failed outside the pull request, its author may call the `retry_agent_review` tool once the current head is unchanged. It retries only that exact head, is bounded, and never answers findings or bypasses a human decision.
+If the automatic review itself failed outside the pull request, its author may call the `retry_agent_review` tool once the current head is unchanged, unless it went over its turns, as the PR is too large for it. It retries only that exact head, is bounded, and never answers findings or bypasses a human decision.
 
 ## After you queue: work the review
 

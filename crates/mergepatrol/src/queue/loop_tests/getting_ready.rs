@@ -665,7 +665,7 @@ impl World {
     }
 
     /// One PR off `main`, on a repo with a `shared.txt`. `pr_file` and `trunk_file` are what each
-    /// side changes: the same file conflicts.
+    /// side changes: the same file conflicts. No `trunk_file` leaves the PR on the trunk's tip.
     async fn one_pr(pr_file: &'static str, trunk_file: &'static str) -> Self {
         Self::new(
             |o| {
@@ -673,7 +673,9 @@ impl World {
                 git(o, &["checkout", "-q", "-b", "pr-1"]);
                 commit(o, pr_file, "from the pr\n", "the PR's change");
                 git(o, &["checkout", "-q", "main"]);
-                commit(o, trunk_file, "from main\n", "the trunk's change");
+                if !trunk_file.is_empty() {
+                    commit(o, trunk_file, "from main\n", "the trunk's change");
+                }
             },
             |s, o| add_pr(s, 1, o),
         )
@@ -1203,7 +1205,7 @@ async fn a_layer_over_a_merged_one_may_merge_too() {
 
 #[tokio::test]
 async fn a_failed_check_is_fixed_off_the_lane_then_merges() {
-    let world = World::one_pr("feature.txt", "other.txt").await;
+    let world = World::one_pr("feature.txt", "").await;
     world.gh.with_mut(|s| checks_fail(s, 1));
     let _drain = world.drain().await;
     world.tick().await;
@@ -1220,6 +1222,28 @@ async fn a_failed_check_is_fixed_off_the_lane_then_merges() {
     let log = git(&world.origin, &["log", "--format=%B", "main..pr-1"]);
     assert!(log.starts_with("Fix it") && log.contains(FIXED_BY), "{log}");
     assert!(log.contains("the PR's change"), "{log}");
+}
+
+#[tokio::test]
+async fn a_failed_check_on_a_pr_behind_the_trunk_rebases_it_first_with_no_fix() {
+    let world = World::one_pr("feature.txt", "other.txt").await;
+    world.gh.with_mut(|s| checks_fail(s, 1));
+    let _drain = world.drain().await;
+    world.tick().await;
+    let key = world.key();
+    world.until(|w| w.ctx.prep.claim(&key, 1).is_some()).await;
+    assert_eq!(world.tasks().len(), 1);
+    assert!(
+        matches!(world.tasks()[0], Task::Rebase),
+        "{:?}",
+        world.tasks()
+    );
+    let log = git(&world.origin, &["log", "--format=%B", "main..pr-1"]);
+    assert!(!log.contains(FIXED_BY), "{log}");
+    assert_eq!(
+        git(&world.origin, &["merge-base", "main", "pr-1"]),
+        git(&world.origin, &["rev-parse", "main"])
+    );
 }
 
 #[tokio::test]
@@ -1609,7 +1633,7 @@ async fn approved_stack(
     world
 }
 
-/// A stack of `pr-1` under `pr-2`, as stack 1. The trunk changes `trunk_file`.
+/// A stack of `pr-1` under `pr-2`, as stack 1. The trunk changes `trunk_file`, or nothing if it is empty.
 async fn stack(lower: &'static str, upper: &'static str, trunk_file: &'static str) -> World {
     World::new(
         |o| {
@@ -1619,7 +1643,9 @@ async fn stack(lower: &'static str, upper: &'static str, trunk_file: &'static st
             git(o, &["checkout", "-q", "-b", "pr-2"]);
             commit(o, upper, "from layer 2\n", "layer 2");
             git(o, &["checkout", "-q", "main"]);
-            commit(o, trunk_file, "from main\n", "the trunk's change");
+            if !trunk_file.is_empty() {
+                commit(o, trunk_file, "from main\n", "the trunk's change");
+            }
         },
         |s, o| {
             s.add_stack(1, &[1, 2], &[1, 2]);
@@ -1643,7 +1669,7 @@ fn under_upper(world: &World) -> String {
 
 #[tokio::test]
 async fn a_stack_s_lower_layer_is_fixed_off_the_lane_and_the_layer_above_goes_onto_it() {
-    let world = stack("lower.txt", "upper.txt", "other.txt").await;
+    let world = stack("lower.txt", "upper.txt", "").await;
     world.gh.with_mut(|s| checks_fail(s, 1));
     let _drain = world.drain().await;
     world.tick().await;
@@ -1666,7 +1692,7 @@ async fn a_stack_s_lower_layer_is_fixed_off_the_lane_and_the_layer_above_goes_on
 
 #[tokio::test]
 async fn a_push_to_the_layer_above_while_a_fix_runs_stops_its_push() {
-    let world = stack("lower.txt", "upper.txt", "other.txt").await;
+    let world = stack("lower.txt", "upper.txt", "").await;
     let lower = world.branch("pr-1");
     let gh = world.gh.clone();
     world.during(async move { gh.with_mut(|s| s.push(2, "pushed")) });
@@ -1679,7 +1705,7 @@ async fn a_push_to_the_layer_above_while_a_fix_runs_stops_its_push() {
 
 #[tokio::test]
 async fn a_restack_that_fails_after_the_fix_leaves_the_stack_to_the_lane() {
-    let world = stack("lower.txt", "upper.txt", "other.txt").await;
+    let world = stack("lower.txt", "upper.txt", "").await;
     let old = world.branch("pr-1");
     let agent = world.agent.clone();
     world.during(async {});
@@ -1774,7 +1800,7 @@ async fn only_the_layer_whose_conflict_the_agent_resolved_loses_its_approval() {
 
 #[tokio::test]
 async fn a_clean_rebase_keeps_every_layers_approval() {
-    let world = approved_stack("lower.txt", "upper.txt", "other.txt").await;
+    let world = approved_stack("lower.txt", "upper.txt", "").await;
     let event = rebase_stack(&world).await;
     assert!(matches!(event, Event::Rebased { .. }), "{event:?}");
     assert_eq!(review_of_head(&world, 1), (ReviewStatus::Approved, None));

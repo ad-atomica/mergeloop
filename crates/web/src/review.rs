@@ -10,6 +10,7 @@ use mergepatrol_core::{
     Answer, Bar, CodeLine, Depth, Judged, Kind, Lean, LineKind, Outcome, PrNumber, Question,
     Related, RepoName, ReviewOverrides, ReviewSettings, ReviewStatus,
 };
+use mergepatrol_resolver::over_turns;
 use mergepatrol_store::ReviewRecord;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -20,8 +21,12 @@ use crate::{ApiError, AppState};
 
 const AUTHOR_REVIEW_RETRIES: u32 = 3;
 
+/// A review that went over its turns gets the same turns again, so a retry fails the same way.
 fn retryable_author_review(review: &ReviewRecord, head: &str) -> bool {
-    review.head_sha == head && review.status == ReviewStatus::Failed && !review.refused
+    review.head_sha == head
+        && review.status == ReviewStatus::Failed
+        && !review.refused
+        && !review.error.as_deref().is_some_and(over_turns)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -672,6 +677,11 @@ pub(crate) async fn retry_agent_review(
             "There is no failed review for the current head.",
         ));
     };
+    if review.status == ReviewStatus::Failed && review.error.as_deref().is_some_and(over_turns) {
+        return Err(ApiError::bad_request(
+            "The agent's review went over its turns: the PR is too large for it, and a retry fails the same way. A human reviews it on GitHub instead.",
+        ));
+    }
     if !retryable_author_review(&review, &head) {
         return Err(ApiError::bad_request(
             "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
@@ -834,6 +844,10 @@ mod tests {
         review.error = Some("reviewer timed out".into());
         assert!(retryable_author_review(&review, "h"));
         assert!(!retryable_author_review(&review, "new"));
+        // Its turns are the same on a retry, so a review that went over them fails again.
+        review.error = Some("the agent failed: Codex went over 100 turns".into());
+        assert!(!retryable_author_review(&review, "h"));
+        review.error = Some("reviewer timed out".into());
         // A review that asks a human is answered, not retried.
         review.status = ReviewStatus::Asks;
         assert!(!retryable_author_review(&review, "h"));

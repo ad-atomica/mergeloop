@@ -198,7 +198,11 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
         }
     }
     git.checkout_detached(dir, &spec.head_sha).await?;
-    let resolver = resolver(&spec.resolver);
+    let mut agent = spec.resolver.clone();
+    if matches!(spec.task, Task::Review { .. }) {
+        agent.max_turns += review_reads(&git, dir, spec).await?;
+    }
+    let resolver = resolver(&agent);
     let job = Job {
         spec,
         git,
@@ -258,6 +262,14 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
         .await?;
     event(events, done, head);
     Ok(())
+}
+
+/// The turns a review gets beyond `max_turns`: one for each file the PR changes, which it may
+/// read. A fixed budget cannot cover a diff of a thousand files.
+async fn review_reads(git: &Git, dir: &Path, spec: &JobSpec) -> Result<u32> {
+    let base = git.merge_base(dir, &spec.trunk_sha, &spec.head_sha).await?;
+    let files = git.changed_files(dir, &base, &spec.head_sha).await?;
+    Ok(u32::try_from(files.len()).unwrap_or(u32::MAX))
 }
 
 /// The agent for the spec's model: the Claude CLI for the Messages API, Codex for the Responses

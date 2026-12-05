@@ -343,6 +343,13 @@ impl Job {
                 let base = base.clone();
                 self.with(P::AwaitingChecks { head, base })
             }
+            // The branch was behind the trunk, so the job rebased it where a fix was to go: that
+            // spent no fix.
+            (P::Fixing { .. }, E::Rebased { head, base }) => Job {
+                fixes: self.fixes - 1,
+                ..self
+            }
+            .with(P::AwaitingChecks { head, base }),
             (P::Fixing { failed, .. }, E::FixFailed(reason) | E::RestackFailed(reason, _))
             | (P::Rechecking { failed, .. }, E::FixFailed(reason) | E::RestackFailed(reason, _)) => {
                 Transition::Ejected(EjectReason::FixFailed {
@@ -506,6 +513,29 @@ mod tests {
                 names: vec!["ci".into()],
                 fixes: 0
             })
+        );
+    }
+
+    #[test]
+    fn a_rebase_where_a_fix_was_to_go_spends_no_fix() {
+        let Transition::Continue(fixing) = failed(rebased(Job::start(7, 1))) else {
+            panic!()
+        };
+        assert_eq!(fixing.fixes, 1);
+        let Transition::Continue(rebased) = fixing.step(Event::Rebased {
+            head: "r1".into(),
+            base: "b2".into(),
+        }) else {
+            panic!()
+        };
+        assert_eq!(rebased.fixes, 0);
+        assert!(rebased.can_fix());
+        assert_eq!(
+            rebased.phase,
+            Phase::AwaitingChecks {
+                head: "r1".into(),
+                base: "b2".into()
+            }
         );
     }
 

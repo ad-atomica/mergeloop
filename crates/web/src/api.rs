@@ -1249,12 +1249,13 @@ pub(crate) async fn set_repo(
 #[derive(Deserialize, TS)]
 #[ts(export)]
 pub struct QueuePull {
-    /// To the front of the queue.
+    /// To the front of the queue, or back to its place. Left out, a queued PR keeps its priority.
     #[serde(default)]
-    pub priority: bool,
+    #[ts(optional)]
+    pub priority: Option<bool>,
 }
 
-/// Queues the PR, or changes the priority of a queued one. The labels do it, put on as the
+/// Queues the PR, or changes the priority of a queued one when `priority` is given. The labels do it, put on as the
 /// user, so GitHub checks that they may.
 pub(crate) async fn queue_pull(
     State(app): State<AppState>,
@@ -1268,7 +1269,7 @@ pub(crate) async fn queue_pull(
     let gh = installation(&app, id).await?;
     open(number, gh.pull_state(&repo, number).await?)?;
     queue(&app, &gh, &token, &repo, number, body.priority).await?;
-    tracing::info!(installation = id, %repo, number, priority = body.priority, "queued from the dashboard");
+    tracing::info!(installation = id, %repo, number, priority = ?body.priority, "queued from the dashboard");
     let state = app.store.repo_state(id, &repo).await?;
     let status = RepoStatusView::read(&app, &repo, Some(id), state.as_ref()).await?;
     // What the queue knows of the PR itself: the repo's status alone cannot say whether it
@@ -1446,15 +1447,15 @@ pub(crate) async fn queue(
     token: &str,
     repo: &RepoName,
     number: u64,
-    priority: bool,
+    priority: Option<bool>,
 ) -> Result<(), ApiError> {
     let user = app.github.as_user(token)?;
     let (labels, _) = repo_labels(app, gh, repo).await?;
     let mut add = vec![labels.trigger.as_str()];
     let mut changed = vec![number];
-    if priority {
+    if priority == Some(true) {
         add.push(&labels.priority);
-    } else {
+    } else if priority == Some(false) {
         // A stack has priority while any of its layers has the label.
         for n in layers(gh, repo, number).await? {
             as_user(
@@ -2336,7 +2337,7 @@ async fn queue_update(
     file: UpdatedFileView,
     pull_request: PullRequestRef,
 ) -> UpdatePullView {
-    let queued = queue(app, gh, token, repo, pull_request.number.into(), false).await;
+    let queued = queue(app, gh, token, repo, pull_request.number.into(), None).await;
     UpdatePullView {
         file,
         pull_request,
@@ -2639,6 +2640,17 @@ pub(crate) async fn delete_api_key(
 
 #[cfg(test)]
 mod tests {
+    /// A queue call that names no priority leaves a queued PR's priority alone: the `mergeloop`
+    /// CLI queues a PR it finds unqueued without one, and a PR labelled with its priority label
+    /// a moment before must not lose it.
+    #[test]
+    fn queueing_without_a_priority_names_none() {
+        let none: QueuePull = serde_json::from_str("{}").unwrap();
+        assert_eq!(none.priority, None);
+        let off: QueuePull = serde_json::from_str(r#"{"priority":false}"#).unwrap();
+        assert_eq!(off.priority, Some(false));
+    }
+
     use super::*;
     use mergepatrol_core::{Hold, PrSummary};
 

@@ -149,7 +149,7 @@ impl Run {
                 }
                 self.turns += 1;
                 if self.turns > max_turns {
-                    bail!("Codex went over {max_turns} turns");
+                    bail!(crate::went_over("Codex", max_turns));
                 }
             }
             Some("turn.completed") => {

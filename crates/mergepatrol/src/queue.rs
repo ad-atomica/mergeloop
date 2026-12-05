@@ -3771,11 +3771,23 @@ async fn run_job(
                 if let Event::RestackFailed(_, fetched) = &event {
                     heads.clone_from(fetched);
                 }
-                if let Event::Fixed { head } = &event {
-                    heads = now.branch_heads(gh, repo).await?;
-                    record_all(ctx, key, &prs, "published", head).await?;
-                    let comment = format!("Pushed a fix as {head}. Waiting for checks.");
-                    comment_all(gh, repo, &prs, &comment).await?;
+                match &event {
+                    Event::Fixed { head } => {
+                        heads = now.branch_heads(gh, repo).await?;
+                        record_all(ctx, key, &prs, "published", head).await?;
+                        let comment = format!("Pushed a fix as {head}. Waiting for checks.");
+                        comment_all(gh, repo, &prs, &comment).await?;
+                    }
+                    Event::Rebased { head, .. } => {
+                        heads = now.branch_heads(gh, repo).await?;
+                        record_all(ctx, key, &prs, "published", head).await?;
+                        let comment = format!(
+                            "Rebased to {head}, as the fix needs what `{}` has. Waiting for checks.",
+                            key.trunk
+                        );
+                        comment_all(gh, repo, &prs, &comment).await?;
+                    }
+                    _ => {}
                 }
                 event
             }
@@ -3939,7 +3951,8 @@ trait Sandbox: Send + Sync {
 
     /// Commits a fix for `failures` on top of `head`, the head of `unit.layers[layer]`, which
     /// sits on `base`. A stack's layers above it are rebased onto the fix. `Event::Fixed` with
-    /// the new head of the top layer, or why it could not.
+    /// the new head of the top layer, or why it could not. A bottom layer behind the trunk is
+    /// rebased onto it instead, and `Event::Rebased` says so: its checks run again first.
     async fn fix(
         &self,
         at: LaneRead<'_>,
@@ -4330,14 +4343,33 @@ impl JobSandbox<'_> {
         let repo = &key.repo;
         let git = Git;
         let pr = &unit.layers[layer];
-        let Fetched { cache, heads, .. } = {
+        let (Fetched { cache, heads, .. }, behind) = {
             let _cache = ctx.caches.lock(repo).await;
             let fetched = fetch_layers(ctx, gh, &git, key, &unit.layers).await?;
             if fetched.heads[layer] != head {
                 return Ok(Event::HeadMoved);
             }
-            fetched
+            let behind = layer == 0 && !git.is_ancestor(&fetched.cache, base, head).await?;
+            (fetched, behind)
         };
+        // CI ran the PR merged into the trunk, so a failure may come from what the trunk has and
+        // the branch lacks. A fix committed on the branch as it is would point at that, and land
+        // on a tree that does not hold it: bring the branch up to the trunk, whose new head runs
+        // its checks again.
+        if behind {
+            return Ok(
+                match self
+                    .rebase_and_publish(at, unit, 0, Conflicts::Resolve)
+                    .await?
+                {
+                    Event::RebaseFailed(why, fetched) => Event::RestackFailed(
+                        format!("rebasing onto `{}` before the fix: {why}", key.trunk),
+                        fetched,
+                    ),
+                    event => event,
+                },
+            );
+        }
         let job_id = format!(
             "{}-{}-{}-fix-{}",
             repo.owner,

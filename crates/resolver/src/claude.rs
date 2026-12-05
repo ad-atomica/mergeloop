@@ -155,7 +155,7 @@ impl Run {
                 self.worked |= event["error"].is_null();
                 self.refused = provider_error && !self.worked;
                 if self.turns > max_turns {
-                    bail!("Claude went over {max_turns} turns");
+                    bail!(crate::went_over("Claude", max_turns));
                 }
             }
             Some("result") => self.result = Some(event.clone()),

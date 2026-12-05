@@ -18,7 +18,7 @@ use mergepatrol_executor::protocol::{
 };
 use mergepatrol_github::setup::Verdict as ReviewVerdict;
 use mergepatrol_github::{App, CodeOwners, Installation, PullRequest, ReviewThread, ThreadComment};
-use mergepatrol_resolver::withdraws;
+use mergepatrol_resolver::{over_turns, withdraws};
 use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, Store};
 use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
@@ -1089,8 +1089,16 @@ fn review_body(mention: &str, repo: &RepoName, number: PrNumber, done: &ReviewDo
         return body;
     }
     if let Some(why) = &done.error {
+        let next = match over_turns(why) {
+            true => {
+                "The PR is too large for the agent's turns, and a retry fails the same way, so a human reviews it instead"
+            }
+            false => {
+                "Its author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead"
+            }
+        };
         body.push_str(&format!(
-            "\n\nThe agent could not review this PR: {}\n\nIts author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead: approve it, or request changes, here on GitHub.",
+            "\n\nThe agent could not review this PR: {}\n\n{next}: approve it, or request changes, here on GitHub.",
             clip(why, TEXT_CHARS)
         ));
         return body;

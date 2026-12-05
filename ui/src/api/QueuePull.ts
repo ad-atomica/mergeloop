@@ -2,6 +2,6 @@
 
 export type QueuePull = { 
 /**
- * To the front of the queue.
+ * To the front of the queue, or back to its place. Left out, a queued PR keeps its priority.
  */
-priority: boolean, };
+priority?: boolean, };

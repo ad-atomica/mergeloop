@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::client::{Client, LONGEST_WAIT, retry_after};
+use crate::client::{Client, LONGEST_WAIT, retry_after, unanswered};
 use crate::gh::gh;
 
 /// A PR as the command line names it.
@@ -158,16 +158,26 @@ pub async fn ask(client: &Client, pr: &Pr<'_>, after: Option<&str>) -> Result<Va
     once_allowed(client, "next_need", args).await
 }
 
-/// The tool's answer, asked again once GitHub's rate limit lifts while it is used up. A used up
-/// rate limit is no failure of the PR's, and an agent told of one as a failure may route around
-/// the queue.
+/// Failures of the server in a row that the loop asks past before it gives up.
+const SERVER_FAILURES: u32 = 5;
+
+/// The tool's answer, asked again once GitHub's rate limit lifts while it is used up, and after a
+/// pause when the server itself failed, as with a transient 500. Neither is a failure of the PR's,
+/// and an agent told of one as a failure may route around the queue.
 async fn once_allowed(client: &Client, tool: &str, args: Value) -> Result<Value> {
+    let mut failed = 0;
     loop {
         let e = match client.json(tool, args.clone()).await {
             Ok(answer) => return Ok(answer),
             Err(e) => e,
         };
         let Some(wait) = retry_after(&e) else {
+            if unanswered(&e) && failed + 1 < SERVER_FAILURES {
+                failed += 1;
+                eprintln!("mergeloop: {e:#}; trying again");
+                tokio::time::sleep(Duration::from_secs(2 * u64::from(failed))).await;
+                continue;
+            }
             return Err(e);
         };
         eprintln!(
