@@ -2575,6 +2575,7 @@ mod tests {
                 summary: PrSummary::default(),
                 layers: Vec::new(),
                 heads: Vec::new(),
+                labeled: Vec::new(),
                 recheck: None,
             }],
             ..Lane::default()
