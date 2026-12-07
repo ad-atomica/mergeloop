@@ -21,7 +21,7 @@ use mergepatrol_executor::protocol::{
 };
 use mergepatrol_executor::proxy::Api;
 use mergepatrol_executor::remote;
-use mergepatrol_executor::{AgentTimedOut, AgentUnavailable};
+use mergepatrol_executor::{AgentOverTurns, AgentTimedOut, AgentUnavailable};
 use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
@@ -96,6 +96,9 @@ async fn run_to(spec: &JobSpec, out: &Path) -> Result<()> {
     let outcome = match run(spec, &repo_dir, &out, &mut events).await {
         Ok(()) => JobOutcome::Done,
         Err(e) if AgentTimedOut::caused(&e) => JobOutcome::TimedOut {
+            reason: format!("{e:#}"),
+        },
+        Err(e) if AgentOverTurns::caused(&e) => JobOutcome::OverTurns {
             reason: format!("{e:#}"),
         },
         Err(e) => match AgentUnavailable::of(&e) {
@@ -199,8 +202,13 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
     }
     git.checkout_detached(dir, &spec.head_sha).await?;
     let mut agent = spec.resolver.clone();
-    if matches!(spec.task, Task::Review { .. }) {
-        agent.max_turns += review_reads(&git, dir, spec).await?;
+    if let Task::Review { max_turns, .. } = spec.task {
+        agent.max_turns = match max_turns {
+            Some(max_turns) => max_turns,
+            None => agent
+                .max_turns
+                .saturating_add(review_reads(&git, dir, spec).await?),
+        };
     }
     let resolver = resolver(&agent);
     let job = Job {
@@ -239,6 +247,7 @@ async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>)
             since,
             reviewed,
             depth,
+            ..
         } => {
             let earlier = Earlier {
                 answered,
@@ -487,7 +496,7 @@ impl Job<'_> {
         match run.outcome {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("the resolver gave up: {reason}"),
-            Outcome::Failed(why) => bail!("the resolver failed: {why}"),
+            Outcome::Failed(why) | Outcome::OverTurns(why) => bail!("the resolver failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why).into()),
             Outcome::Unavailable(why) => return Err(AgentUnavailable(why).into()),
         }
@@ -603,7 +612,7 @@ impl Job<'_> {
         match outcome {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
-            Outcome::Failed(why) => bail!("the agent failed: {why}"),
+            Outcome::Failed(why) | Outcome::OverTurns(why) => bail!("the agent failed: {why}"),
             Outcome::TimedOut(why) => return Err(AgentTimedOut(why.clone()).into()),
             Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
         }
@@ -912,7 +921,9 @@ impl Job<'_> {
         );
         match &run.outcome {
             Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
-            Outcome::Failed(why) | Outcome::TimedOut(why) => bail!("the agent failed: {why}"),
+            Outcome::Failed(why) | Outcome::OverTurns(why) | Outcome::TimedOut(why) => {
+                bail!("the agent failed: {why}")
+            }
             Outcome::GaveUp(why) => bail!("the agent gave up: {why}"),
             Outcome::Resolved if !done => bail!("the agent answered nothing"),
             Outcome::Resolved => {}
@@ -925,10 +936,14 @@ impl Job<'_> {
 /// The most findings a review keeps, so its summary fits GitHub.
 pub(crate) const FINDINGS_MAX: usize = 25;
 
-/// The review in the agent's answer, once it reviewed: its JSON, alone or in a code block.
+/// The review in the agent's answer, once it reviewed: its JSON, alone or in a code block. A run
+/// that reached its time or turns says which, as the same budget reaches it again.
 fn parse_review(outcome: &Outcome, text: &str) -> Result<ReviewOutput> {
-    if let Outcome::Unavailable(why) = outcome {
-        return Err(AgentUnavailable(why.clone()).into());
+    match outcome {
+        Outcome::Unavailable(why) => return Err(AgentUnavailable(why.clone()).into()),
+        Outcome::TimedOut(why) => return Err(AgentTimedOut(why.clone()).into()),
+        Outcome::OverTurns(why) => return Err(AgentOverTurns(why.clone()).into()),
+        _ => {}
     }
     let mut output: ReviewOutput = mergepatrol_resolver::reply_json(outcome, text)?;
     output.findings.retain(|f| !f.title.trim().is_empty());
@@ -1289,6 +1304,7 @@ fn cast(run: &Resolution) -> Vote {
         Outcome::Resolved => vote(&run.text),
         Outcome::GaveUp(why)
         | Outcome::Failed(why)
+        | Outcome::OverTurns(why)
         | Outcome::TimedOut(why)
         | Outcome::Unavailable(why) => abstain(why.clone()),
     }
@@ -1474,6 +1490,14 @@ mod tests {
         assert!(AgentUnavailable::of(&after_work(later, true)).is_none());
         let why = parse_review(&refused, text).unwrap_err();
         assert!(AgentUnavailable::of(&why).is_some(), "{why:#}");
+        // A run that reached its time or turns says which: the orchestrator does not run it again.
+        let why =
+            parse_review(&Outcome::TimedOut("codex did not finish".into()), text).unwrap_err();
+        assert!(AgentTimedOut::caused(&why), "{why:#}");
+        let why =
+            parse_review(&Outcome::OverTurns("Codex went over 3 turns".into()), text).unwrap_err();
+        assert!(AgentOverTurns::caused(&why), "{why:#}");
+        assert_eq!(why.to_string(), "Codex went over 3 turns");
     }
 
     #[tokio::test]

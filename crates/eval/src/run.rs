@@ -141,6 +141,7 @@ pub fn spec(case: &Case, agent: &Agent, api: ApiAccess) -> JobSpec {
             since: None,
             reviewed: None,
             depth: agent.depth,
+            max_turns: None,
         },
         update: Default::default(),
     }
@@ -175,6 +176,7 @@ pub fn case_run(case: &Case, ran: JobRan) -> CaseRun {
                 (
                     JobOutcome::Failed { reason }
                     | JobOutcome::TimedOut { reason }
+                    | JobOutcome::OverTurns { reason }
                     | JobOutcome::Unavailable { reason },
                     _,
                 ) => failed(reason),
@@ -266,6 +268,7 @@ mod tests {
                 since: None,
                 reviewed: None,
                 depth: Depth::Deep,
+                max_turns: None,
             }
         );
         let r = s.resolver;

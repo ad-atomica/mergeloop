@@ -1286,6 +1286,7 @@ impl ReviewStore for Mem {
         }
         let r = ReviewRecord {
             refused: false,
+            ran_out: None,
             id: reviews.len() as i64 + 1,
             installation_id,
             repo: repo.clone(),
@@ -1322,6 +1323,7 @@ impl ReviewStore for Mem {
         r.summary = done.summary.clone();
         r.findings = done.findings.clone();
         r.asked = done.asked.clone();
+        r.ran_out = done.ran_out.clone();
         Ok(true)
     }
     async fn retry_review(&self, _: i64, _: i64, _: &str, _: Duration) -> Result<()> {
@@ -1352,6 +1354,7 @@ impl ReviewStore for Mem {
         if let Some(r) = from {
             reviews.push(ReviewRecord {
                 refused: false,
+                ran_out: None,
                 id: r.id + 100,
                 head_sha: after.to_owned(),
                 since_head: match r.status {
@@ -1389,6 +1392,7 @@ impl ReviewStore for Mem {
         let id = reviews.len() as i64 + 1;
         reviews.push(ReviewRecord {
             refused: false,
+            ran_out: None,
             id,
             head_sha: after.to_owned(),
             since_head: None,
@@ -2892,6 +2896,21 @@ async fn an_authors_rebase_keeps_the_approval_and_what_they_push_on_it_is_review
     assert_eq!(
         p.push("v1").await,
         (Some(Hold::Reviewing), Some("r2".into()))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_push_on_an_approved_head_too_large_for_a_diff_id_is_reviewed_alone() {
+    let p = Pushes::new(&[("v0", "-", &["a", "v0"]), ("v1", "-", &["a", "v0", "v1"])]);
+    // GitHub's compare lists too many of its files for an id.
+    p.run.gh.state.lock().unwrap().diff_ids.clear();
+    assert_eq!(p.push("v0").await, (Some(Hold::Reviewing), None));
+    p.run.store.finish_review(1, ReviewStatus::Approved);
+
+    assert_eq!(
+        p.push("v1").await,
+        (Some(Hold::Reviewing), Some("v0".into())),
+        "only what came after the approved head"
     );
 }
 

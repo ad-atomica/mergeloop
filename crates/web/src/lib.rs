@@ -1422,6 +1422,7 @@ mod tests {
         };
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),
@@ -2562,6 +2563,98 @@ mod tests {
             calls.contains(&"ghp_admin /repos/o/r".to_owned()),
             "{calls:?}"
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_review_retry_that_cannot_help_or_whose_caller_names_no_user_says_why(pool: PgPool) {
+        use mergepatrol_core::ReviewStatus;
+        use mergepatrol_store::{ReviewDone, ReviewStore};
+        let store = PgStore::migrate(pool.clone()).await.unwrap();
+        let github = fake::github(|call| match (call.token, call.path) {
+            (_, "/rate_limit") => (200, "{}".into()),
+            (_, "/repos/o/r") => (200, r#"{"permissions":{"push":true}}"#.into()),
+            (_, "/repos/o/r/installation") => (200, r#"{"id":1}"#.into()),
+            // An App's installation token, as a workflow's `GITHUB_TOKEN` is, has no user.
+            ("ghs_bot", "/user") => (403, "Resource not accessible by integration".into()),
+            (_, "/graphql") => {
+                let pr = serde_json::json!({
+                    "number": 7, "state": "OPEN", "title": "t", "body": "", "isDraft": false,
+                    "isCrossRepository": false, "reviewDecision": null, "baseRefName": "main",
+                    "headRefName": "b", "headRefOid": "head", "stack": null,
+                    "labels": { "nodes": [] }, "files": { "nodes": [] },
+                    "url": "u", "createdAt": "c", "additions": 0, "deletions": 0,
+                    "changedFiles": 345, "author": { "login": "ada", "avatarUrl": "" },
+                    "latestOpinionatedReviews": { "nodes": [] },
+                    "reviewRequests": { "nodes": [] }, "commits": { "nodes": [] },
+                });
+                let data = serde_json::json!({ "data": { "repository": { "pullRequest": pr } } });
+                (200, data.to_string())
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+        let (router, cookie) = with_github(pool, github).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let fail = |number: u64, refused: bool, error: &'static str| {
+            let store = &store;
+            let repo = &repo;
+            async move {
+                let r = store
+                    .start_review(1, repo, number, "head", None, None)
+                    .await
+                    .unwrap();
+                let claim = store
+                    .claim_review(std::time::Duration::from_secs(60))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .claim;
+                let done = ReviewDone {
+                    refused,
+                    ran_out: None,
+                    status: ReviewStatus::Failed,
+                    error: Some(error.into()),
+                    summary: String::new(),
+                    findings: Vec::new(),
+                    asked: Vec::new(),
+                };
+                store.finish_review(r.id, claim, &done).await.unwrap();
+            }
+        };
+        let retry = |number: u64, auth: (&'static str, String)| {
+            let path = format!("/api/w/1/repos/o/r/pulls/{number}/agent-review/retry");
+            let req = Request::post(path)
+                .header(auth.0, auth.1)
+                .body(Body::empty());
+            send(&router, req.unwrap())
+        };
+        let bot = || ("authorization", "Bearer ghs_bot".to_owned());
+
+        // Refused, the agent's answer is the same whoever asks.
+        fail(
+            7,
+            true,
+            "The PR changes 345 files, more than the agent reviews (150).",
+        )
+        .await;
+        let res = retry(7, bot()).await;
+        let status = res.status();
+        let text = text_of(res).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(
+            text.contains("a retry gives the same answer: The PR changes 345 files"),
+            "{text}"
+        );
+
+        // A retry that could help needs the author, whom an installation token cannot name.
+        fail(8, false, "the agent crashed").await;
+        let res = retry(8, bot()).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        assert!(text_of(res).await.contains("names no GitHub user"));
+
+        // Signed in, the author is who they signed in as.
+        let res = retry(8, ("cookie", cookie.clone())).await;
+        assert_eq!(res.status(), StatusCode::OK);
     }
 
     #[sqlx::test(migrations = false)]

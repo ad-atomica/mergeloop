@@ -823,6 +823,19 @@ impl Installation {
         Ok(diff_id_of(&r))
     }
 
+    /// How many files `head` changes since it left `base`, at most the `COMPARE_FILES` GitHub
+    /// lists.
+    pub async fn files_changed(&self, repo: &RepoName, base: &str, head: &str) -> Result<u64> {
+        let r: Value = self
+            .rest(
+                Method::GET,
+                &format!("/repos/{repo}/compare/{base}...{head}"),
+                None,
+            )
+            .await?;
+        Ok(r["files"].as_array().context("files")?.len() as u64)
+    }
+
     /// The commits `head` has since it left `base`, oldest first. `None` when they are not one
     /// line of commits, as a merge makes, or GitHub may list only some of them.
     pub async fn commits(

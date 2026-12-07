@@ -168,13 +168,15 @@ pub enum HoldReasonView {
     NoSubscription,
     /// The account's public repos are over MergeLoop's fair-use limit for the hour.
     FairUseLimit,
-    /// The agent is reviewing it, the queue's first gate.
     /// Getting ready off the lane: the agent resolves its conflict.
     PrepRebasing,
     /// Getting ready off the lane: its checks run.
     PrepChecks,
     /// Getting ready off the lane: the agent fixes its failed checks.
     PrepFixing,
+    /// Getting ready off the lane, the agent cannot run, as when its key is out of credit.
+    AgentUnavailable,
+    /// The agent is reviewing it, the queue's first gate.
     Reviewing,
     /// The agent's review asks a human about what it was not sure of.
     ReviewAsks,
@@ -232,6 +234,7 @@ impl From<&Hold> for HoldView {
             Hold::PrepRebasing => HoldReasonView::PrepRebasing,
             Hold::PrepChecks { .. } => HoldReasonView::PrepChecks,
             Hold::PrepFixing => HoldReasonView::PrepFixing,
+            Hold::AgentUnavailable { .. } => HoldReasonView::AgentUnavailable,
             Hold::Reviewing => HoldReasonView::Reviewing,
             Hold::ReviewAsks => HoldReasonView::ReviewAsks,
             Hold::ReviewFailed => HoldReasonView::ReviewFailed,

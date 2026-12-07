@@ -2,6 +2,7 @@
 import type { AgentReviewStatusView } from "./AgentReviewStatusView";
 import type { AnswerView } from "./AnswerView";
 import type { FindingView } from "./FindingView";
+import type { LimitView } from "./LimitView";
 import type { QuestionView } from "./QuestionView";
 
 /**
@@ -20,7 +21,12 @@ error: string | null,
  * The agent does not review this PR at all, as `error` says: retrying gives the same answer,
  * so it is split into smaller PRs or a human reviews it.
  */
-refused: boolean, summary: string, 
+refused: boolean, 
+/**
+ * The limit the agent's run reached, as `error` says: a retry on the same budget reaches it
+ * again, so a human reviews the PR.
+ */
+ran_out: LimitView | null, summary: string, 
 /**
  * What the agent asks about first, then what it sent back to the author, then the rest.
  */

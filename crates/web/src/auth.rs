@@ -28,7 +28,7 @@ use mergepatrol_core::RepoName;
 use mergepatrol_github::AppCredentials;
 pub(crate) use mergepatrol_github::percent_encode;
 use mergepatrol_github::setup::{self, Pkce, random_token};
-use mergepatrol_github::setup::{Revoked, UserInstallation, UserToken};
+use mergepatrol_github::setup::{Forbidden, Revoked, UserInstallation, UserToken};
 use mergepatrol_store::{GITHUB_APP, LoginCode, Scope, Sealed, Session, SessionKind, Workspace};
 use parking_lot::Mutex;
 use secrecy::ExposeSecret;
@@ -444,6 +444,26 @@ impl Caller {
         match self {
             Self::User(user) => user.github_token(state),
             Self::Token(token) => Ok(token.clone()),
+        }
+    }
+
+    /// The caller's GitHub login. A token of no user, as an App's installation token is, is
+    /// refused: it cannot act as a person.
+    pub(crate) async fn login(&self, state: &AppState) -> Result<String, ApiError> {
+        let token = match self {
+            Self::User(user) => return Ok(user.login().to_owned()),
+            Self::Token(token) => token,
+        };
+        match state.github.as_user(token)?.user().await {
+            Ok(user) => Ok(user.login),
+            Err(e) if e.is::<Revoked>() => Err(token_refused()),
+            Err(e) if e.is::<Forbidden>() => Err(ApiError::Status(
+                StatusCode::FORBIDDEN,
+                "This token names no GitHub user, as an App's installation token does: call with \
+                 your own token (`gh auth token`) or sign in with `mergeloop login`."
+                    .into(),
+            )),
+            Err(e) => Err(e.into()),
         }
     }
 }

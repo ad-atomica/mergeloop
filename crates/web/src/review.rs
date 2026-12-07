@@ -7,10 +7,9 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use mergepatrol_core::{
-    Answer, Bar, CodeLine, Depth, Judged, Kind, Lean, LineKind, Outcome, PrNumber, Question,
+    Answer, Bar, CodeLine, Depth, Judged, Kind, Lean, Limit, LineKind, Outcome, PrNumber, Question,
     Related, RepoName, ReviewOverrides, ReviewSettings, ReviewStatus,
 };
-use mergepatrol_resolver::over_turns;
 use mergepatrol_store::ReviewRecord;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -21,12 +20,13 @@ use crate::{ApiError, AppState};
 
 const AUTHOR_REVIEW_RETRIES: u32 = 3;
 
-/// A review that went over its turns gets the same turns again, so a retry fails the same way.
+/// A review that ran out of its time or turns gets the same budget again, so a retry fails the
+/// same way.
 fn retryable_author_review(review: &ReviewRecord, head: &str) -> bool {
     review.head_sha == head
         && review.status == ReviewStatus::Failed
         && !review.refused
-        && !review.error.as_deref().is_some_and(over_turns)
+        && review.ran_out.is_none()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, TS)]
@@ -311,6 +311,24 @@ impl From<ReviewStatus> for AgentReviewStatusView {
     }
 }
 
+/// The limit a review's run reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LimitView {
+    Time,
+    Turns,
+}
+
+impl From<Limit> for LimitView {
+    fn from(l: Limit) -> Self {
+        match l {
+            Limit::Time => Self::Time,
+            Limit::Turns => Self::Turns,
+        }
+    }
+}
+
 /// The agent's review of a PR's head.
 #[derive(Serialize, TS)]
 #[ts(export)]
@@ -323,6 +341,9 @@ pub struct AgentReviewView {
     /// The agent does not review this PR at all, as `error` says: retrying gives the same answer,
     /// so it is split into smaller PRs or a human reviews it.
     pub refused: bool,
+    /// The limit the agent's run reached, as `error` says: a retry on the same budget reaches it
+    /// again, so a human reviews the PR.
+    pub ran_out: Option<LimitView>,
     pub summary: String,
     /// What the agent asks about first, then what it sent back to the author, then the rest.
     pub findings: Vec<FindingView>,
@@ -600,6 +621,7 @@ impl From<ReviewRecord> for AgentReviewView {
             head_sha: r.head_sha,
             error: r.error,
             refused: r.refused,
+            ran_out: r.ran_out.map(|r| r.limit.into()),
             summary: r.summary,
             findings: findings
                 .into_iter()
@@ -661,30 +683,41 @@ pub(crate) async fn retry_agent_review(
 ) -> Result<Json<Option<AgentReviewView>>, ApiError> {
     let repo = repo_name(owner, name)?;
     let id = caller.repo(&app, id, &repo).await?;
-    let token = caller.github_token(&app)?;
-    let login = app.github.as_user(&token)?.user().await?.login;
     let gh = installation(&app, id).await?;
     let pull = gh.pull_request(&repo, number).await?;
-    if !pull.authored_by(&login) {
-        return Err(ApiError::Status(
-            StatusCode::FORBIDDEN,
-            "Only the pull request author may retry its review.".into(),
-        ));
-    }
-    let head = pull.head_ref_oid;
+    let head = pull.head_ref_oid.clone();
     let Some(review) = app.store.review_at_head(id, &repo, number, &head).await? else {
         return Err(ApiError::bad_request(
             "There is no failed review for the current head.",
         ));
     };
-    if review.status == ReviewStatus::Failed && review.error.as_deref().is_some_and(over_turns) {
-        return Err(ApiError::bad_request(
-            "The agent's review went over its turns: the PR is too large for it, and a retry fails the same way. A human reviews it on GitHub instead.",
-        ));
+    // Whether a retry can help comes first: it is the same answer whoever asks.
+    if review.status == ReviewStatus::Failed && review.refused {
+        let why = review
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .trim_end_matches('.');
+        return Err(ApiError::bad_request(&format!(
+            "The agent does not review this PR, and a retry gives the same answer: {why}."
+        )));
+    }
+    if review.status == ReviewStatus::Failed
+        && let Some(ran_out) = &review.ran_out
+    {
+        return Err(ApiError::bad_request(&format!(
+            "{ran_out}, and a retry on the same budget fails the same way. A human reviews it on GitHub instead."
+        )));
     }
     if !retryable_author_review(&review, &head) {
         return Err(ApiError::bad_request(
             "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
+        ));
+    }
+    if !pull.authored_by(&caller.login(&app).await?) {
+        return Err(ApiError::Status(
+            StatusCode::FORBIDDEN,
+            "Only the pull request author may retry its review.".into(),
         ));
     }
     if !app
@@ -813,6 +846,7 @@ mod tests {
     fn record(findings: Vec<Judged>, answers: BTreeMap<String, Answer>) -> ReviewRecord {
         ReviewRecord {
             refused: false,
+            ran_out: None,
             since_head: None,
             diff_id: None,
             claim: 0,
@@ -841,13 +875,29 @@ mod tests {
     fn author_retry_requires_failed_review_of_exact_head() {
         let mut review = record(Vec::new(), BTreeMap::new());
         review.status = ReviewStatus::Failed;
-        review.error = Some("reviewer timed out".into());
+        review.error = Some("the sandbox is down".into());
         assert!(retryable_author_review(&review, "h"));
         assert!(!retryable_author_review(&review, "new"));
-        // Its turns are the same on a retry, so a review that went over them fails again.
-        review.error = Some("the agent failed: Codex went over 100 turns".into());
-        assert!(!retryable_author_review(&review, "h"));
-        review.error = Some("reviewer timed out".into());
+        // Its budget is the same on a retry, so a review that ran out of its time or turns
+        // fails again.
+        for limit in [
+            mergepatrol_core::Limit::Time,
+            mergepatrol_core::Limit::Turns,
+        ] {
+            review.ran_out = Some(mergepatrol_core::RanOut {
+                limit,
+                budget: mergepatrol_core::Budget {
+                    provider: mergepatrol_core::Provider::Anthropic,
+                    model: "m".into(),
+                    effort: "medium".into(),
+                    depth: Depth::Standard,
+                    timeout_secs: 900,
+                    max_turns: 157,
+                },
+            });
+            assert!(!retryable_author_review(&review, "h"));
+        }
+        review.ran_out = None;
         // A review that asks a human is answered, not retried.
         review.status = ReviewStatus::Asks;
         assert!(!retryable_author_review(&review, "h"));

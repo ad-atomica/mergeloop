@@ -72,7 +72,11 @@ async fn a_fix_after_an_intervening_failed_review_settles_the_original_request()
         &settings,
         &ReviewSettings::default(),
     )
-    .conclude(&world.ctx, Err("The review agent could not run".into()))
+    .conclude(
+        &world.ctx,
+        Err(String::from("The review agent could not run").into()),
+        false,
+    )
     .await
     .unwrap();
     let failed = world.store.review(failed.id).await.unwrap().unwrap();

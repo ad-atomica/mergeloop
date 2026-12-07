@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Hold, PrNumber, RepoName};
+use crate::{Hold, PrNumber, Provider, RepoName};
 
 /// What a finding is about. Some kinds hurt more when they are wrong, so each has its own bar.
 #[derive(
@@ -665,6 +665,60 @@ pub enum LineKind {
     Context,
     Added,
     Removed,
+}
+
+/// Which of its limits a review's run reached before it answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Limit {
+    /// It ran out of time.
+    Time,
+    /// It went over its turns.
+    Turns,
+}
+
+/// What a review runs with: the agent, how hard it looks, and its time and turns. A run with the
+/// same budget on the same PR reaches the same limit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Budget {
+    /// Who runs the model: the same model name may run elsewhere, on another provider.
+    pub provider: Provider,
+    pub model: String,
+    pub effort: String,
+    pub depth: Depth,
+    pub timeout_secs: u64,
+    /// The turns the job gives it: its base turns, and one for each file the PR changes.
+    pub max_turns: u32,
+}
+
+/// A review that reached `limit` on `budget`: running it again with that budget only reaches it
+/// again, so a human reviews the PR instead.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RanOut {
+    pub limit: Limit,
+    pub budget: Budget,
+}
+
+impl std::fmt::Display for RanOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Budget {
+            provider: _,
+            model,
+            effort,
+            depth,
+            timeout_secs,
+            max_turns,
+        } = &self.budget;
+        let limit = match self.limit {
+            Limit::Time => format!("ran out of its {} minutes", timeout_secs.div_ceil(60)),
+            Limit::Turns => format!("went over its {max_turns} turns"),
+        };
+        write!(
+            f,
+            "the review {limit}, by {model} at {effort} effort and {} depth",
+            depth.as_str()
+        )
+    }
 }
 
 /// Where a review is.

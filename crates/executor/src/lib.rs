@@ -66,6 +66,26 @@ impl AgentTimedOut {
     }
 }
 
+/// The agent a job ran went over its turns. Unlike [`AgentTimedOut`], a run with the same turns on
+/// the same work goes over them again.
+#[derive(Debug)]
+pub struct AgentOverTurns(pub String);
+
+impl std::fmt::Display for AgentOverTurns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AgentOverTurns {}
+
+impl AgentOverTurns {
+    /// Whether `e`, or what it wraps, is an agent that went over its turns.
+    pub fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|c| c.is::<AgentOverTurns>())
+    }
+}
+
 /// The model provider would not run the agent a job needed: its key has no credit or was
 /// refused, or the provider is over its limit or down. That says nothing of the PR.
 #[derive(Debug)]

@@ -9,9 +9,9 @@ use std::pin::Pin;
 use std::process::{Command, Stdio};
 
 use base64::Engine;
-use mergepatrol_core::{FIXED_BY, Outcome, Settled, UPDATED_BY};
+use mergepatrol_core::{FIXED_BY, Limit, Outcome, Settled, UPDATED_BY};
 use mergepatrol_executor::protocol::{JobResult, Update};
-use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, TimedOut};
+use mergepatrol_executor::{AgentTimedOut, TimedOut};
 use mergepatrol_git::cache_path;
 use serde_json::{Value, json};
 use tokio::sync::Barrier;
@@ -81,6 +81,8 @@ struct Agent {
     times_out: Mutex<u32>,
     /// How many of the next jobs end with their agent out of time.
     agent_times_out: Mutex<u32>,
+    /// How many of the next jobs end with their agent over its turns.
+    over_turns: Mutex<u32>,
     /// How many of the next jobs the model provider will not run.
     unavailable: Mutex<u32>,
     tasks: Mutex<Vec<Task>>,
@@ -197,6 +199,20 @@ impl Executor for Agent {
             return Ok(JobResult {
                 outcome: JobOutcome::TimedOut {
                     reason: "claude did not finish in 900s".into(),
+                },
+                events: Vec::new(),
+            });
+        }
+        let over_turns = {
+            let mut left = self.over_turns.lock().unwrap();
+            let over = *left > 0;
+            *left = left.saturating_sub(1);
+            over
+        };
+        if over_turns {
+            return Ok(JobResult {
+                outcome: JobOutcome::OverTurns {
+                    reason: "claude went over its turns".into(),
                 },
                 events: Vec::new(),
             });
@@ -615,6 +631,7 @@ impl World {
             fails: Default::default(),
             times_out: Default::default(),
             agent_times_out: Default::default(),
+            over_turns: Default::default(),
             unavailable: Default::default(),
             tasks: Default::default(),
             updates: Default::default(),
@@ -822,7 +839,7 @@ impl World {
         let pr = self.pr(1);
         let bars = ReviewSettings::default();
         Reviewing::new(&self.installation, &pr, r, settings, &bars)
-            .conclude(&self.ctx, Ok(output))
+            .conclude(&self.ctx, Ok(output), false)
             .await
             .unwrap();
     }
@@ -1086,7 +1103,7 @@ async fn a_rebase_whose_agent_runs_out_of_time_runs_again_not_ejected() {
 }
 
 #[tokio::test]
-async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
+async fn a_rebase_the_provider_will_not_run_holds_the_pr_and_runs_again_uncounted() {
     let mut world = World::one_pr("feature.txt", "other.txt").await;
     world.gh.with_mut(|s| {
         s.prs.get_mut(&1).unwrap().conflicting = true;
@@ -1102,7 +1119,8 @@ async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
     Arc::get_mut(&mut world.ctx).unwrap().billing = Some(Arc::new(billing));
     *world.agent.unavailable.lock().unwrap() = 2;
     let _drain = world.drain().await;
-    let mut failed_ticks = 0;
+    let id = (1, repo(), 1);
+    let mut held = 0;
     let since = Instant::now();
     while world.merged().is_empty() {
         assert!(
@@ -1110,13 +1128,27 @@ async fn a_rebase_the_provider_will_not_run_runs_again_uncounted() {
             "stuck: {:?}",
             world.kinds(1)
         );
-        if let Err(e) = world.try_tick().await {
-            assert!(AgentUnavailable::of(&e).is_some(), "{e:#}");
-            failed_ticks += 1;
+        world.tick().await;
+        // Off the lane, the PR waits on a person to restore the agent, and says why.
+        let [(1, state)] = &world.lane()[..] else {
+            continue;
+        };
+        if state.contains("AgentUnavailable") {
+            assert!(state.contains("Credit balance is too low"), "{state}");
+            held += 1;
+            world.ctx.prep.retry_agent(&id);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(failed_ticks, 1, "the lane's job was refused, and ran again");
+    assert_eq!(
+        held, 2,
+        "each refused job held the PR until the agent tried again"
+    );
+    assert!(world.did(1, "agent-unavailable"), "{:?}", world.kinds(1));
+    assert!(
+        !world.did(1, "prep-left"),
+        "the lane's agent cannot run either"
+    );
     assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
     assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
     let counted = plans
@@ -1886,6 +1918,65 @@ async fn a_push_while_a_review_waits_or_runs_drops_it_for_the_new_head() {
             "running: {running}: the slot went back"
         );
         assert_eq!(world.ctx.jobs.watched(1, &repo(), 1), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_review_that_reaches_a_limit_fails_once_and_its_next_head_does_not_run_again() {
+    for limit in [Limit::Time, Limit::Turns] {
+        let world = World::one_pr("feature.txt", "other.txt").await;
+        world.review_on();
+        world.tick().await;
+        match limit {
+            Limit::Time => *world.agent.agent_times_out.lock().unwrap() = 1,
+            Limit::Turns => *world.agent.over_turns.lock().unwrap() = 1,
+        }
+        let settings = world.ctx.config.repo_defaults.clone();
+        let bars = ReviewSettings::default();
+        let run = |head: String| {
+            let world = &world;
+            let (settings, bars) = (&settings, &bars);
+            async move {
+                let r = world
+                    .store
+                    .start_review(1, &repo(), 1, &head, None, None)
+                    .await
+                    .unwrap();
+                let pr = world.pr(1);
+                // A retry would reach the store's `retry_review`, which the fake does not have.
+                Reviewing::new(&world.installation, &pr, &r, settings, bars)
+                    .review(&world.ctx)
+                    .await
+                    .unwrap();
+                world.store.review(r.id).await.unwrap().unwrap()
+            }
+        };
+
+        let first = run(world.pr(1).head_ref_oid).await;
+        assert_eq!(
+            first.status,
+            ReviewStatus::Failed,
+            "{limit:?}: {:?} {:?}",
+            world.kinds(1),
+            world.tasks()
+        );
+        assert_eq!(first.ran_out.as_ref().map(|r| r.limit), Some(limit));
+        assert_eq!(world.tasks().len(), 1, "{limit:?}: one run, no retry");
+
+        // The author pushes: the same budget would reach the same limit, so no agent runs.
+        let second = run(author_pushes(&world)).await;
+        assert_eq!(second.status, ReviewStatus::Failed, "{limit:?}");
+        assert_eq!(second.ran_out, first.ran_out, "{limit:?}");
+        assert!(
+            second.error.as_deref().unwrap().contains("same budget"),
+            "{limit:?}: {:?}",
+            second.error
+        );
+        assert_eq!(
+            world.tasks().len(),
+            1,
+            "{limit:?}: the new head ran nothing"
+        );
     }
 }
 

@@ -29,8 +29,9 @@ pub(crate) fn bypass_proxy(cmd: &mut Command, url: &str) {
 pub(crate) enum Ended {
     /// The CLI exited by itself, with its stderr.
     Exited(ExitStatus, String),
-    /// It was killed because `on_event` stopped it. Why.
-    Stopped(String),
+    /// It was killed because `on_event` stopped it, as it does once the run went over its
+    /// turns. Why.
+    OverTurns(String),
     /// It was killed for running out of time. Says so.
     TimedOut(String),
 }
@@ -81,7 +82,7 @@ pub(crate) async fn stream(
     );
     match tokio::time::timeout(timeout, read).await {
         Ok(Ok(Ok(()))) => {}
-        Ok(Ok(Err(e))) => return Ok(Ended::Stopped(format!("{e:#}"))),
+        Ok(Ok(Err(e))) => return Ok(Ended::OverTurns(format!("{e:#}"))),
         Ok(Err(e)) => return Err(e),
         Err(_) => {
             return Ok(Ended::TimedOut(format!(

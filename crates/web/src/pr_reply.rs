@@ -468,6 +468,7 @@ mod tests {
     fn review(status: ReviewStatus, findings: Vec<Judged>) -> ReviewRecord {
         ReviewRecord {
             refused: false,
+            ran_out: None,
             id: 1,
             installation_id: 1,
             repo: RepoName::parse("o/r").unwrap(),

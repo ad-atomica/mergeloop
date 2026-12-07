@@ -18,6 +18,8 @@ use parking_lot::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use mergepatrol_executor::AgentUnavailable;
+
 use super::{
     Conflicts, Ctx, JobSandbox, LaneRead, Runs, Sandbox, Unit, record_all, rerun_failed,
     still_queued,
@@ -43,6 +45,9 @@ impl Drop for Claim {
 
 /// How soon a job the tick asks for starts, also while the lane's job runs.
 const DRAIN_EVERY: Duration = Duration::from_secs(2);
+/// How long a PR whose agent could not run waits before the agent tries again: a person has to
+/// restore its key or credit first.
+const AGENT_RETRY: Duration = Duration::from_secs(10 * 60);
 
 type PrId = (u64, RepoName, PrNumber);
 /// Shared, so a claim can outlive the borrow of `Prep`, as a job's task does.
@@ -85,6 +90,8 @@ pub struct Prep {
     next_claim: AtomicU64,
     /// The head of each PR left to the lane: its job could not settle it.
     left: Mutex<HashMap<PrId, String>>,
+    /// The head of each PR whose job the agent could not run, why, and since when.
+    unavailable: Mutex<HashMap<PrId, (String, String, Instant)>>,
     /// The head of each PR the lane found a conflict on, which GitHub may not say yet.
     conflicts: Mutex<HashMap<PrId, String>>,
     /// Each PR's head that its checks hold, and since when.
@@ -101,6 +108,26 @@ impl Prep {
 
     fn left_to_lane(&self, id: &PrId, head: &str) -> bool {
         self.left.lock().get(id).is_some_and(|h| h == head)
+    }
+
+    /// Why the agent could not run the job of the PR's `head`, until it tries again: after
+    /// `AGENT_RETRY`, or on a new head.
+    fn agent_unavailable(&self, id: &PrId, head: &str) -> Option<String> {
+        let mut unavailable = self.unavailable.lock();
+        match unavailable.get(id) {
+            Some((h, why, at)) if h == head && at.elapsed() < AGENT_RETRY => Some(why.clone()),
+            Some(_) => {
+                unavailable.remove(id);
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// The agent tries the job of PR `id` again at the next tick.
+    #[cfg(test)]
+    pub(super) fn retry_agent(&self, id: &PrId) {
+        self.unavailable.lock().remove(id);
     }
 
     /// Whether what `unit` needs of an agent is for here to do, and not its job in the lane.
@@ -273,6 +300,9 @@ pub(super) async fn hold(
     if let Some(hold) = ctx.prep.holding(&id) {
         return Ok(Some(hold));
     }
+    if let Some(reason) = ctx.prep.agent_unavailable(&id, head) {
+        return Ok(Some(Hold::AgentUnavailable { reason }));
+    }
     if ctx.prep.left_to_lane(&id, head) {
         return Ok(None);
     }
@@ -365,6 +395,17 @@ async fn run(ctx: &Ctx, gh: &Installation, w: Wanted, claim: Claim) {
     let id = (key.installation_id, key.repo.clone(), w.unit.number);
     let head = w.unit.top().head_ref_oid.clone();
     let event = job(ctx, gh, &w).await;
+    // Not the PR's to settle, nor the lane's, whose agent could not run either: the PR waits
+    // here for a person to restore the agent, and says so.
+    if let Some(why) = event.as_ref().err().and_then(AgentUnavailable::of) {
+        let why = why.to_string();
+        ok(record_all(ctx, key, &prs, "agent-unavailable", &why).await);
+        let since = Instant::now();
+        ctx.prep.unavailable.lock().insert(id, (head, why, since));
+        drop(claim);
+        ctx.wakers.wake_repo(key.installation_id, &key.repo);
+        return;
+    }
     let why = match event {
         Ok(Event::Rebased { head, .. } | Event::Fixed { head }) => {
             ok(record_all(ctx, key, &prs, "published", &head).await);

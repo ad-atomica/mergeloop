@@ -206,30 +206,9 @@ pub struct Resolution {
     pub text: String,
 }
 
-/// How a run that used all its turns says so. A retry gives it the same turns, so it ends the
-/// same way: `over_turns` tells it from a failure a retry may clear.
+/// How a run that used all its turns says so.
 pub(crate) fn went_over(agent: &str, max_turns: u32) -> String {
     format!("{agent} went over {max_turns} turns")
-}
-
-/// Whether `why`, the reason a run failed, is that it went over its turns.
-pub fn over_turns(why: &str) -> bool {
-    why.contains(" went over ") && why.trim_end().ends_with(" turns")
-}
-
-#[cfg(test)]
-mod over_turns_tests {
-    use super::*;
-
-    #[test]
-    fn a_run_that_used_all_its_turns_is_told_from_other_failures() {
-        assert!(over_turns(&format!(
-            "the agent failed: {}",
-            went_over("Codex", 100)
-        )));
-        assert!(over_turns(&went_over("Claude", 3)));
-        assert!(!over_turns("the agent failed: over its time"));
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -238,8 +217,11 @@ pub enum Outcome {
     /// The agent was not sure, or the failure is not the PR's to fix, and said why. MergeLoop
     /// ejects the PR rather than guess.
     GaveUp(String),
-    /// The run broke: it went over its turns, or the CLI failed.
+    /// The CLI failed.
     Failed(String),
+    /// The run went over its turns. A run with the same turns on the same work goes over them
+    /// again.
+    OverTurns(String),
     /// The run outlasted its time. That says nothing of the PR: the agent may be slow, or its
     /// machine may be, so the work is asked again, not ejected.
     TimedOut(String),

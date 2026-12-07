@@ -183,7 +183,7 @@ impl Run {
 
     fn outcome(&self, ended: Ended) -> Outcome {
         let (status, stderr) = match ended {
-            Ended::Stopped(why) => return Outcome::Failed(why),
+            Ended::OverTurns(why) => return Outcome::OverTurns(why),
             Ended::TimedOut(why) => return Outcome::TimedOut(why),
             Ended::Exited(status, stderr) => (status, stderr),
         };
@@ -417,9 +417,12 @@ mod tests {
             run.on(&item("command_execution", ""), 3).unwrap();
         }
         let why = run.on(&item("command_execution", ""), 3).unwrap_err();
-        let r = run.end(Ended::Stopped(format!("{why:#}")), Some("gpt-6.1-sol"));
+        let r = run.end(Ended::OverTurns(format!("{why:#}")), Some("gpt-6.1-sol"));
         assert_eq!(r.turns, 4);
-        assert_eq!(r.outcome, Outcome::Failed("Codex went over 3 turns".into()));
+        assert_eq!(
+            r.outcome,
+            Outcome::OverTurns("Codex went over 3 turns".into())
+        );
     }
 
     #[test]

@@ -2,10 +2,9 @@
 #
 # Cost tiers:
 #   draft PR       nothing runs.
-#   ready PR       `lint`: ui check, rustfmt and clippy.
-#   queued PR      the PR carries MergeLoop's `mergepatrol` label (`.mergepatrol/mergepatrol.yml`), so
-#                  `labeled` starts `check`, the test suite, and every later push re-runs it unless
-#                  `carry` reuses the previous verdict.
+#   ready PR       same-repository PRs run `lint` and the required `check` test suite.
+#   queued PR      MergeLoop's `mergepatrol` label also starts `check`. A later push runs the suite
+#                  again unless `carry` reuses the previous verdict.
 #   batch PR       MergeLoop tests a batch on a draft `mergeloop/batch-*` PR of this repository and
 #                  waits for the required check there, so a batch runs everything and never carries.
 #   fork PR        `lint` only, with no secrets; a maintainer queues it to run `check`.
@@ -27,9 +26,8 @@ permissions:
   contents: read
 
 # A push to main has its own group, so a later commit never cancels an earlier one. Another label's
-# event gets its own group: it must not cancel a queued run in progress. Nor may an event read
-# before the PR was queued, as a push seconds before its label: its run skips `check`, and GitHub
-# can start it after the label's run.
+# event gets its own group: it must not cancel a queued run in progress. An event captured before
+# a PR was queued also keeps its own group, since a fork's unqueued run skips `check`.
 concurrency:
   group: ci-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'mergepatrol' && '-label' || '' }}${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'mergepatrol') && '-unqueued' || '' }}
   cancel-in-progress: true
@@ -152,7 +150,7 @@ jobs:
 
   check:
     name: ${{ github.event_name && 'check' }}
-    if: ${{ !cancelled() && (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository) || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) && (github.event_name != 'pull_request' || contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) || github.event.action == 'labeled' && github.event.label.name == 'mergepatrol') && needs.carry.outputs.carried != 'true' }}
+    if: ${{ !cancelled() && (github.event.pull_request.draft != true || (startsWith(github.head_ref, 'mergeloop/batch-') && github.event.pull_request.head.repo.full_name == github.repository)) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository || contains(github.event.pull_request.labels.*.name, 'mergepatrol')) && (github.event_name != 'pull_request' || contains(fromJSON('["opened","reopened","synchronize","ready_for_review"]'), github.event.action) || github.event.action == 'labeled' && github.event.label.name == 'mergepatrol') && needs.carry.outputs.carried != 'true' }}
     needs: carry
     runs-on: ubuntu-24.04
     timeout-minutes: 30

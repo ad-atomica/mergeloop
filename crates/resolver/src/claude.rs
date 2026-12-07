@@ -205,7 +205,7 @@ fn cost_usd(result: &Value) -> Option<f64> {
 /// How the run ended, from the CLI's `result` event, and whether the provider `refused` it.
 fn outcome(ended: Ended, result: Option<&Value>, refused: bool) -> Outcome {
     let (status, stderr) = match ended {
-        Ended::Stopped(why) => return Outcome::Failed(why),
+        Ended::OverTurns(why) => return Outcome::OverTurns(why),
         Ended::TimedOut(why) => return Outcome::TimedOut(why),
         Ended::Exited(status, stderr) => (status, stderr),
     };
@@ -310,11 +310,11 @@ mod tests {
         assert!(matches!(outcome(exited(), None, false), Outcome::Failed(_)));
         assert_eq!(
             outcome(
-                Ended::Stopped("Claude went over 3 turns".into()),
+                Ended::OverTurns("Claude went over 3 turns".into()),
                 None,
                 false
             ),
-            Outcome::Failed("Claude went over 3 turns".into())
+            Outcome::OverTurns("Claude went over 3 turns".into())
         );
         assert_eq!(
             outcome(

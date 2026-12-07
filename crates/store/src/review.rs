@@ -6,7 +6,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use mergepatrol_core::{
-    Answer, Judged, Outcome, PrNumber, Question, RepoName, ReviewSettings, ReviewStatus,
+    Answer, Judged, Outcome, PrNumber, Question, RanOut, RepoName, ReviewSettings, ReviewStatus,
     carry_back, dismiss_sent_back, newly_settled, settle_answers,
 };
 use sqlx::Row;
@@ -35,6 +35,8 @@ pub struct ReviewRecord {
     pub error: Option<String>,
     /// The agent does not review this PR at all, so a retry gives the same answer.
     pub refused: bool,
+    /// The run reached its time or turns on this budget, which a retry reaches again.
+    pub ran_out: Option<RanOut>,
     pub attempts: u32,
     pub summary: String,
     pub findings: Vec<Judged>,
@@ -66,6 +68,8 @@ pub struct ReviewDone {
     pub error: Option<String>,
     /// The agent does not review this PR at all: `error` says why.
     pub refused: bool,
+    /// The run reached its time or turns, and on which budget: `error` says how.
+    pub ran_out: Option<RanOut>,
     pub summary: String,
     pub findings: Vec<Judged>,
     pub asked: Vec<String>,
@@ -234,7 +238,7 @@ pub trait ReviewStore: Send + Sync {
 /// A review's columns, for `concat!`: sqlx takes only literal SQL.
 macro_rules! columns {
     () => {
-        r#"id, installation_id, repo, number, head_sha, since_head, diff_id, status, claim, error, refused, attempts,
+        r#"id, installation_id, repo, number, head_sha, since_head, diff_id, status, claim, error, refused, ran_out, attempts,
     summary, findings, asked, answers, answered_by, note, questions,
     EXTRACT(EPOCH FROM answered_at - asked_at)::INT AS waited_secs,
     to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS created_at,
@@ -257,6 +261,10 @@ fn record(row: &PgRow) -> Result<ReviewRecord> {
         claim: row.get("claim"),
         error: row.get("error"),
         refused: row.get("refused"),
+        ran_out: row
+            .get::<Option<serde_json::Value>, _>("ran_out")
+            .map(serde_json::from_value)
+            .transpose()?,
         attempts: row.get::<i32, _>("attempts") as u32,
         summary: row.get("summary"),
         findings: serde_json::from_value(row.get("findings"))?,
@@ -491,7 +499,7 @@ impl ReviewStore for PgStore {
             "UPDATE agent_reviews
              SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
                  claimed_at = NULL, retry_at = NULL, updated_at = now()
-             WHERE id = $1 AND head_sha = $2 AND status = 'failed' AND NOT refused
+             WHERE id = $1 AND head_sha = $2 AND status = 'failed' AND NOT refused AND ran_out IS NULL
                AND author_attempts < $3",
         )
         .bind(id)
@@ -525,7 +533,7 @@ impl ReviewStore for PgStore {
     async fn finish_review(&self, id: i64, claim: i64, done: &ReviewDone) -> Result<bool> {
         let updated = sqlx::query(
             "UPDATE agent_reviews SET status = $2, error = $3, summary = $4, findings = $5,
-                 asked = $6, refused = $8, claimed_at = NULL, retry_at = NULL, updated_at = now(),
+                 asked = $6, refused = $8, ran_out = $9, claimed_at = NULL, retry_at = NULL, updated_at = now(),
                  asked_at = CASE WHEN $2 IN ('asks', 'failed') THEN now() END
              WHERE id = $1 AND status = 'running' AND claim = $7",
         )
@@ -537,6 +545,7 @@ impl ReviewStore for PgStore {
         .bind(&done.asked)
         .bind(claim)
         .bind(done.refused)
+        .bind(done.ran_out.as_ref().map(serde_json::to_value).transpose()?)
         .execute(&self.pool)
         .await?;
         Ok(updated.rows_affected() == 1)
@@ -916,6 +925,7 @@ mod tests {
     fn asks() -> ReviewDone {
         ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),
@@ -979,6 +989,7 @@ mod tests {
             .claim;
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status,
             error: None,
             summary: "s".into(),
@@ -1203,6 +1214,7 @@ mod tests {
         };
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Changes,
             error: None,
             summary: "s".into(),
@@ -1282,6 +1294,7 @@ mod tests {
             );
             let failed = ReviewDone {
                 refused: false,
+                ran_out: None,
                 status: ReviewStatus::Failed,
                 error: Some("worker timeout".into()),
                 summary: String::new(),
@@ -1324,6 +1337,7 @@ mod tests {
         assert_eq!(claim.id, fresh.id);
         let approved = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Approved,
             error: None,
             summary: String::new(),
@@ -1407,6 +1421,7 @@ mod tests {
 
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Asks,
             error: None,
             summary: "s".into(),
@@ -1651,6 +1666,7 @@ mod tests {
             .claim;
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Approved,
             error: None,
             summary: "s".into(),
@@ -1714,6 +1730,7 @@ mod tests {
             .claim;
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Approved,
             error: None,
             summary: "s".into(),

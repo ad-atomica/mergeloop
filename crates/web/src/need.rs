@@ -331,7 +331,8 @@ fn need(status: &PullStateView, exit: Option<&ExitRecord>) -> Need {
         | HoldReasonView::WorkflowApproval
         | HoldReasonView::ForkEditsOff
         | HoldReasonView::NoQueue
-        | HoldReasonView::NoSubscription => NeedKind::Human,
+        | HoldReasonView::NoSubscription
+        | HoldReasonView::AgentUnavailable => NeedKind::Human,
         // Each lifts by itself.
         HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
@@ -406,7 +407,8 @@ fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventReco
         | HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
         | HoldReasonView::PrepChecks
-        | HoldReasonView::PrepFixing => false,
+        | HoldReasonView::PrepFixing
+        | HoldReasonView::AgentUnavailable => false,
     };
     events.iter().find(|e| match of_review {
         true => REVIEW_ENDS.contains(&e.kind.as_str()),
@@ -441,7 +443,7 @@ fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
             "#{pr} is a draft{on}. If its work is done, publish it with `gh pr ready {pr} --repo {repo}`. If not, finish it first, or tell the user it waits on them. Then run `{then}`."
         ),
         NeedKind::ReviewFailed => format!(
-            "MergeLoop's review{on} failed. Read why with `mergeloop call get_agent_review {args}`. If it says `refused`, the agent does not review #{pr} at all and a retry gives the same answer: tell the user to split it into smaller PRs or have a human review it on GitHub, then run `{then}` in the background. If it says the agent went over its turns, the PR is too large for it and a retry fails the same way: skip the retry. Otherwise, if you authored #{pr}, retry the review with `mergeloop call retry_agent_review {args}`, then run `{then}`. If the retry is refused, as when you are not its author or its retries are spent, a human reviews #{pr} on GitHub instead, approving it or requesting changes: tell the user, then run `{then}` in the background."
+            "MergeLoop's review{on} failed. Read why with `mergeloop call get_agent_review {args}`. If it says `refused`, the agent does not review #{pr} at all and a retry gives the same answer: tell the user to split it into smaller PRs or have a human review it on GitHub, then run `{then}` in the background. If it has `ran_out`, the agent ran out of its time or turns, and a retry on the same budget fails the same way: skip the retry, and tell the user a human reviews #{pr} on GitHub, then run `{then}` in the background. Otherwise, if you authored #{pr}, retry the review with `mergeloop call retry_agent_review {args}`, then run `{then}`. If the retry is refused, as when you are not its author or its retries are spent, a human reviews #{pr} on GitHub instead, approving it or requesting changes: tell the user, then run `{then}` in the background."
         ),
         NeedKind::Human => format!(
             "It waits on a human: {detail}. Nothing here is yours to do. Tell the user what it waits for, then run `{then}` in the background: it returns once something changes."
@@ -623,6 +625,20 @@ mod tests {
         assert_eq!(kind(HoldReasonView::ReviewRequired), NeedKind::Human);
         assert_eq!(kind(HoldReasonView::Reviewing), NeedKind::Wait);
         assert_eq!(kind(HoldReasonView::PrepFixing), NeedKind::Wait);
+        assert_eq!(kind(HoldReasonView::AgentUnavailable), NeedKind::Human);
+    }
+
+    #[test]
+    fn an_agent_that_cannot_run_is_told_in_the_brief() {
+        let hold = mergepatrol_core::Hold::AgentUnavailable {
+            reason: "claude: Credit balance is too low".into(),
+        };
+        let mut status = status(held(HoldReasonView::AgentUnavailable, None));
+        status.queue.as_mut().unwrap().hold = Some((&hold).into());
+        let v = super::view(status, None, &[], None, None, None, Reader::Agent);
+        assert_eq!(v.needs, NeedKind::Human);
+        assert!(v.brief.contains("Credit balance is too low"), "{}", v.brief);
+        assert!(v.brief.contains("workspace admin"), "{}", v.brief);
     }
 
     #[test]
@@ -1036,6 +1052,7 @@ mod tests {
             PrepRebasing,
             PrepChecks,
             PrepFixing,
+            AgentUnavailable,
             Reviewing,
             ReviewAsks,
             ReviewFailed,

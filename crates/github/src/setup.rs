@@ -383,16 +383,32 @@ async fn get_as(http: &reqwest::Client, url: String, token: &str) -> Result<reqw
 }
 
 /// A 403 or 429's error: `RateLimited` when it says the token's rate limit is used up, told at
-/// once rather than waited out, so the caller hears why and when to ask again. Else GitHub's
-/// own words.
+/// once rather than waited out, so the caller hears why and when to ask again. Else
+/// `Forbidden`, in GitHub's own words.
 async fn refusal(res: reqwest::Response) -> anyhow::Error {
     let (status, headers) = (res.status(), res.headers().clone());
     let body = res.text().await.unwrap_or_default();
     match crate::app::rate_limited(status, &headers, &body) {
         Some(limited) => limited.into(),
-        None => anyhow::anyhow!("GitHub answered {status}: {body}"),
+        None => Forbidden { status, body }.into(),
     }
 }
+
+/// GitHub will not let the token do this, for a reason other than its rate limit: an App's
+/// installation token may not read `/user`, say.
+#[derive(Debug)]
+pub struct Forbidden {
+    pub status: reqwest::StatusCode,
+    pub body: String,
+}
+
+impl std::fmt::Display for Forbidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub answered {}: {}", self.status, self.body)
+    }
+}
+
+impl std::error::Error for Forbidden {}
 
 /// GitHub refused the user's change: they lack the access it needs.
 #[derive(Debug)]
@@ -441,7 +457,7 @@ impl AsUser {
         get_as(&self.http, format!("{}{path}", self.api), &self.token).await
     }
 
-    /// The token's user.
+    /// The token's user. `Forbidden` for a token of no user, as an App's installation token is.
     pub async fn user(&self) -> Result<GithubUser> {
         Ok(self.get("/user").await?.error_for_status()?.json().await?)
     }

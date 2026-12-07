@@ -9,22 +9,25 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use mergepatrol_core::{
-    Answered, Evidence, FINDING_MARKS as MARKS, Finding, Judged, Lean, PrNumber, REPLY_MARKS,
-    RepoName, RepoSettings, ReviewSettings, ReviewStatus, SentBack, TITLE_CHARS, Verdict,
-    Verification, clip, finding_title, review_status, settled_by, thread_title as norm,
+    Answered, Budget, Evidence, FINDING_MARKS as MARKS, Finding, Judged, Lean, Limit, PrNumber,
+    REPLY_MARKS, RanOut, RepoName, RepoSettings, ReviewSettings, ReviewStatus, SentBack,
+    TITLE_CHARS, Verdict, Verification, clip, finding_title, review_status, settled_by,
+    thread_title as norm,
 };
 use mergepatrol_executor::protocol::{
     ANSWER_FILE, JobOutcome, JobSpec, REVIEW_FILE, ReviewOutput, Task,
 };
 use mergepatrol_github::setup::Verdict as ReviewVerdict;
 use mergepatrol_github::{App, CodeOwners, Installation, PullRequest, ReviewThread, ThreadComment};
-use mergepatrol_resolver::{over_turns, withdraws};
+use mergepatrol_resolver::withdraws;
 use mergepatrol_store::{LaneKey, ReviewDone, ReviewRecord, Store};
 use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
+use crate::queue::{
+    Alive, Commits, Ctx, RESOLVER_MAX_TURNS, app_credentials, counted, job_spec, record,
+};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -228,34 +231,115 @@ impl Reviewing<'_> {
     /// the PR, and drops it if the PR was pushed to before the agent was done.
     pub(crate) async fn review(&self, ctx: &Ctx) -> Result<()> {
         let r = self.record;
-        // A refusal is the PR's own: running again gives the same answer.
-        let (found, retried) = match refused(self.pr) {
-            Some(why) => (Err(why), false),
-            None => match self.run(ctx).await {
+        // A refusal is the PR's own, and a run that reached its time or turns reaches them again
+        // on the same budget: running again gives the same answer.
+        // Counting what the agent reads can fail outside the PR, as the run can: it is retried.
+        let files = self.changed_files().await;
+        let refusal = files.as_ref().ok().and_then(|&n| refused(self.pr, n));
+        let (found, retried) = match (&refusal, files) {
+            (Some(why), _) => (Err(Unreviewed::from(why.clone())), false),
+            (None, Err(e)) => (Err(Unreviewed::from(format!("{e:#}"))), true),
+            (None, Ok(files)) => match self.run(ctx, files).await {
+                Ok(output) => (Ok(output), true),
                 // The new head gets a review of its own.
                 Err(e) if Outdated::caused(&e) => {
                     return ctx.store.stale_review(r.id, r.claim).await;
                 }
-                found => (found.map_err(|e| format!("{e:#}")), true),
+                Err(e) => match e.downcast::<Spent>() {
+                    Ok(Spent { ran_out, why }) => (
+                        Err(Unreviewed {
+                            why,
+                            ran_out: Some(ran_out),
+                        }),
+                        false,
+                    ),
+                    Err(e) => (Err(Unreviewed::from(format!("{e:#}"))), true),
+                },
             },
         };
         let output = match found {
             Ok(output) => Ok(output),
-            Err(why) if retried && r.attempts + 1 < ATTEMPTS && !why.starts_with(NO_KEY) => {
+            Err(u) if retried && r.attempts + 1 < ATTEMPTS && !u.why.starts_with(NO_KEY) => {
                 ctx.store
-                    .retry_review(r.id, r.claim, &why, RETRY_AFTER)
+                    .retry_review(r.id, r.claim, &u.why, RETRY_AFTER)
                     .await?;
                 return Ok(());
             }
-            Err(why) => Err(why),
+            Err(u) => Err(u),
         };
-        recover_conclusion(ctx.store.as_ref(), r, self.conclude(ctx, output).await).await
+        let concluded = self.conclude(ctx, output, refusal.is_some()).await;
+        recover_conclusion(ctx.store.as_ref(), r, concluded).await
+    }
+
+    /// How many files the agent reads: those since the head it approved when it reviews only
+    /// what was pushed on top, else all the PR's.
+    async fn changed_files(&self) -> Result<u64> {
+        match &self.record.since_head {
+            Some(since) => {
+                let head = &self.pr.head_ref_oid;
+                self.gh.files_changed(&self.record.repo, since, head).await
+            }
+            None => Ok(self.pr.changed_files()),
+        }
     }
 }
 
-/// Why the agent does not review `pr` at all, if it does not.
-fn refused(pr: &PullRequest) -> Option<String> {
-    let changed = pr.changed_files();
+/// Why the agent did not review: what `error` says, and the limit its run reached, when that is why.
+pub(crate) struct Unreviewed {
+    why: String,
+    ran_out: Option<RanOut>,
+}
+
+impl From<String> for Unreviewed {
+    fn from(why: String) -> Self {
+        Self { why, ran_out: None }
+    }
+}
+
+/// The review's run reached a limit of its budget, which a run on the same budget reaches again.
+#[derive(Debug)]
+struct Spent {
+    ran_out: RanOut,
+    why: String,
+}
+
+impl std::fmt::Display for Spent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Spent {}
+
+/// A job's agent reached `Limit`, as the job said why.
+#[derive(Debug)]
+struct Reached(Limit, String);
+
+impl std::fmt::Display for Reached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+impl std::error::Error for Reached {}
+
+/// What the last review of an earlier head reached, when it reached a limit on `budget`: this
+/// head runs on the same budget, so it fails as that one did without running. A new head does
+/// not start the attempts over.
+fn carried(earlier: &[ReviewRecord], budget: &Budget) -> Option<Spent> {
+    let last = earlier.first()?;
+    let ran_out = last.ran_out.as_ref().filter(|r| r.budget == *budget)?;
+    Some(Spent {
+        why: format!(
+            "{ran_out}, on {}; this head runs on the same budget",
+            &last.head_sha[..last.head_sha.len().min(12)]
+        ),
+        ran_out: ran_out.clone(),
+    })
+}
+
+/// Why the agent does not review `pr`, of whose files it reads `changed`, if it does not.
+fn refused(pr: &PullRequest, changed: u64) -> Option<String> {
     if pr.is_cross_repository {
         // A fork's code is not trusted: no agent reads it, as none rebases or fixes it.
         Some("The agent does not review PRs from forks.".to_owned())
@@ -316,6 +400,7 @@ async fn retry_after_error(
     }
     let done = ReviewDone {
         refused: false,
+        ran_out: None,
         status: ReviewStatus::Failed,
         error: Some(error),
         summary: summary.into(),
@@ -377,11 +462,10 @@ struct Earlier {
     reviewed: Option<String>,
 }
 
-async fn earlier(ctx: &Ctx, gh: &Installation, r: &ReviewRecord) -> Result<Earlier> {
-    let earlier = earlier_reviews(ctx, r).await?;
-    let answered = answered_before(&earlier);
+async fn earlier(gh: &Installation, r: &ReviewRecord, earlier: &[ReviewRecord]) -> Earlier {
+    let answered = answered_before(earlier);
     let threads = threads(gh, r).await;
-    let (reviewed, findings) = sent_back_before(&earlier).unzip();
+    let (reviewed, findings) = sent_back_before(earlier).unzip();
     let sent_back = findings
         .unwrap_or_default()
         .into_iter()
@@ -400,11 +484,11 @@ async fn earlier(ctx: &Ctx, gh: &Installation, r: &ReviewRecord) -> Result<Earli
             }
         })
         .collect();
-    Ok(Earlier {
+    Earlier {
         answered,
         sent_back,
         reviewed: reviewed.map(str::to_owned),
-    })
+    }
 }
 
 /// The branch of the stack layer below the PR, which its review reads its changes from: those
@@ -414,9 +498,10 @@ fn below(pr: &PullRequest) -> Option<String> {
 }
 
 impl Reviewing<'_> {
-    /// Runs the review in the sandbox. `Err` says why the agent could not review, or is
+    /// Runs the review in the sandbox. `Err` says why the agent could not review, is `Spent` when
+    /// it reached its time or turns, here or on an earlier head with the same budget, or is
     /// `Outdated`.
-    async fn run(&self, ctx: &Ctx) -> Result<ReviewOutput> {
+    async fn run(&self, ctx: &Ctx, files: u64) -> Result<ReviewOutput> {
         let Self {
             gh,
             ref key,
@@ -425,11 +510,12 @@ impl Reviewing<'_> {
             settings,
             bars,
         } = *self;
+        let earlier_reviews = earlier_reviews(ctx, r).await?;
         let Earlier {
             answered,
             sent_back,
             reviewed,
-        } = earlier(ctx, gh, r).await?;
+        } = earlier(gh, r, &earlier_reviews).await;
         let job_id = format!(
             "{}-{}-{}-review-{}",
             r.repo.owner,
@@ -438,12 +524,15 @@ impl Reviewing<'_> {
             &r.head_sha[..8]
         );
         let trunk = gh.branch_sha(&r.repo, &pr.base_ref_name).await?;
+        // Allow one turn for each file in the review's scope.
+        let max_turns = RESOLVER_MAX_TURNS.saturating_add(u32::try_from(files).unwrap_or(u32::MAX));
         let task = Task::Review {
             answered,
             sent_back,
             since: r.since_head.clone(),
             reviewed,
             depth: bars.depth,
+            max_turns: Some(max_turns),
         };
         let commits = Commits {
             head: &r.head_sha,
@@ -458,7 +547,30 @@ impl Reviewing<'_> {
                 spec.resolver.provider.name()
             );
         }
-        let out = run_job(ctx, gh, settings, key, r.number, &job_id, &spec).await?;
+        let budget = Budget {
+            provider: spec.resolver.provider,
+            model: spec.resolver.model.clone(),
+            effort: spec.resolver.effort.clone(),
+            depth: bars.depth,
+            timeout_secs: spec.resolver.timeout_secs,
+            max_turns,
+        };
+        if let Some(spent) = carried(&earlier_reviews, &budget) {
+            return Err(spent.into());
+        }
+        let out = run_job(ctx, gh, settings, key, r.number, &job_id, &spec)
+            .await
+            .map_err(|e| match e.downcast::<Reached>() {
+                Ok(Reached(limit, why)) => {
+                    let ran_out = RanOut { limit, budget };
+                    Spent {
+                        why: format!("{ran_out}: {why}"),
+                        ran_out,
+                    }
+                    .into()
+                }
+                Err(e) => e,
+            })?;
         let text = tokio::fs::read(out.join(REVIEW_FILE))
             .await
             .context("the job wrote no review")?;
@@ -499,13 +611,12 @@ async fn run_job(
     for e in &result.events {
         record(ctx, key, number, &e.kind, &e.message).await?;
     }
-    if let JobOutcome::Failed { reason }
-    | JobOutcome::TimedOut { reason }
-    | JobOutcome::Unavailable { reason } = result.outcome
-    {
-        bail!("{reason}");
+    match result.outcome {
+        JobOutcome::Done => Ok(out),
+        JobOutcome::TimedOut { reason } => Err(Reached(Limit::Time, reason).into()),
+        JobOutcome::OverTurns { reason } => Err(Reached(Limit::Turns, reason).into()),
+        JobOutcome::Failed { reason } | JobOutcome::Unavailable { reason } => bail!("{reason}"),
     }
-    Ok(out)
 }
 
 /// The PR's reviews of earlier heads that finished, newest first.
@@ -570,11 +681,13 @@ fn rounds_spent(earlier: &[ReviewRecord]) -> bool {
 impl Reviewing<'_> {
     /// Ends the review: approved when it holds nothing, sent back to the author when it found
     /// what they should fix, else it asks the people who own the code in question. `Err` is why
-    /// the agent could not review: a human reviews the whole PR. Then posts it on GitHub.
+    /// the agent could not review: a human reviews the whole PR, and `refused` when the agent does
+    /// not review it at all. Then posts it on GitHub.
     pub(crate) async fn conclude(
         &self,
         ctx: &Ctx,
-        output: std::result::Result<ReviewOutput, String>,
+        output: std::result::Result<ReviewOutput, Unreviewed>,
+        refused: bool,
     ) -> Result<()> {
         let Self {
             gh,
@@ -589,7 +702,7 @@ impl Reviewing<'_> {
         let Some(now) = as_reviewed(ctx, gh, key, r, settings).await? else {
             return ctx.store.stale_review(r.id, r.claim).await;
         };
-        let done = judge(ctx, gh, pr, r, bars, output).await?;
+        let done = judge(ctx, gh, pr, r, bars, output, refused).await?;
         if !ctx.store.finish_review(r.id, r.claim, &done).await? {
             return Ok(());
         }
@@ -608,11 +721,12 @@ async fn judge(
     pr: &PullRequest,
     r: &ReviewRecord,
     bars: &ReviewSettings,
-    output: std::result::Result<ReviewOutput, String>,
+    output: std::result::Result<ReviewOutput, Unreviewed>,
+    refused: bool,
 ) -> Result<ReviewDone> {
-    let (summary, mut findings, error) = match output {
-        Ok(o) => (o.summary, bars.judge(o.findings), None),
-        Err(why) => (String::new(), Vec::new(), Some(why)),
+    let (summary, mut findings, error, ran_out) = match output {
+        Ok(o) => (o.summary, bars.judge(o.findings), None, None),
+        Err(u) => (String::new(), Vec::new(), Some(u.why), u.ran_out),
     };
     let earlier = earlier_reviews(ctx, r).await?;
     // The author had their rounds and it still finds what to send back: a human decides.
@@ -628,7 +742,8 @@ async fn judge(
         _ => Vec::new(),
     };
     Ok(ReviewDone {
-        refused: refused(pr).is_some(),
+        refused,
+        ran_out,
         status,
         error,
         summary,
@@ -1089,10 +1204,8 @@ fn review_body(mention: &str, repo: &RepoName, number: PrNumber, done: &ReviewDo
         return body;
     }
     if let Some(why) = &done.error {
-        let next = match over_turns(why) {
-            true => {
-                "The PR is too large for the agent's turns, and a retry fails the same way, so a human reviews it instead"
-            }
+        let next = match done.ran_out.is_some() {
+            true => "A retry on the same budget fails the same way, so a human reviews it instead",
             false => {
                 "Its author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead"
             }
@@ -1313,7 +1426,7 @@ fn answer_body(answer: &std::result::Result<String, String>, withdrew: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mergepatrol_core::{Bar, Kind};
+    use mergepatrol_core::{Bar, Depth, Kind, Provider};
     use mergepatrol_store::ReviewStore;
 
     #[test]
@@ -1330,10 +1443,59 @@ mod tests {
             }))
             .unwrap()
         };
-        assert_eq!(refused(&pr(FILES_MAX, false)), None);
-        let why = refused(&pr(914, false)).unwrap();
+        assert_eq!(refused(&pr(FILES_MAX, false), FILES_MAX), None);
+        let why = refused(&pr(914, false), 914).unwrap();
         assert!(why.contains("changes 914 files"), "{why}");
-        assert!(refused(&pr(1, true)).unwrap().contains("forks"));
+        assert!(refused(&pr(1, true), 1).unwrap().contains("forks"));
+        // Pushed on an approved head, it is what the agent reads that counts, not the PR's total.
+        assert_eq!(refused(&pr(914, false), 3), None);
+    }
+
+    #[test]
+    fn a_limit_reached_on_the_same_budget_carries_to_the_next_head() {
+        let budget = Budget {
+            provider: Provider::Anthropic,
+            model: "opus".into(),
+            effort: "high".into(),
+            depth: Depth::Standard,
+            timeout_secs: 900,
+            max_turns: 40,
+        };
+        let ran_out = |budget: Budget| RanOut {
+            limit: Limit::Turns,
+            budget,
+        };
+        let mut last = review(1, false, None);
+        last.status = ReviewStatus::Failed;
+        last.ran_out = Some(ran_out(budget.clone()));
+
+        let spent = carried(std::slice::from_ref(&last), &budget).expect("the same budget");
+        assert_eq!(spent.ran_out, ran_out(budget.clone()));
+        assert!(
+            spent.why.contains("went over its 40 turns"),
+            "{}",
+            spent.why
+        );
+        assert!(spent.why.contains("on head1;"), "{}", spent.why);
+
+        // One more changed file is one more turn: a new budget, which runs.
+        let more = Budget {
+            max_turns: 41,
+            ..budget.clone()
+        };
+        assert!(carried(std::slice::from_ref(&last), &more).is_none());
+        // The same model on another provider is a new budget too.
+        let elsewhere = Budget {
+            provider: Provider::OpenRouter,
+            ..budget.clone()
+        };
+        assert!(carried(std::slice::from_ref(&last), &elsewhere).is_none());
+        // Only the newest earlier review counts: a later one that ran, ran on its own.
+        let ran = review(2, false, None);
+        assert!(carried(&[ran, last.clone()], &budget).is_none());
+        last.ran_out = None;
+        assert!(carried(&[last], &budget).is_none());
+        assert!(carried(&[], &budget).is_none());
     }
 
     fn review(id: i64, sent_back: bool, answered_by: Option<&str>) -> ReviewRecord {
@@ -1364,6 +1526,7 @@ mod tests {
         };
         ReviewRecord {
             refused: false,
+            ran_out: None,
             since_head: None,
             diff_id: None,
             claim: 0,
@@ -1433,6 +1596,7 @@ mod tests {
         finding.finding.evidence.as_mut().unwrap().output = "before\0after".into();
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Changes,
             error: None,
             summary: "Review completed".into(),
@@ -1654,6 +1818,7 @@ mod tests {
         f.sent_back = false;
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Approved,
             error: None,
             summary: String::new(),
@@ -1678,6 +1843,7 @@ mod tests {
         let findings = ReviewSettings::default().judge(vec![old.clone()]);
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: review_status(&findings, false),
             error: None,
             summary: String::new(),
@@ -1758,6 +1924,7 @@ mod tests {
         cleared.sent_back = false;
         let done = ReviewDone {
             refused: false,
+            ran_out: None,
             status: ReviewStatus::Changes,
             error: None,
             summary: huge.clone(),
@@ -1772,6 +1939,7 @@ mod tests {
         );
         let failed = ReviewDone {
             refused: false,
+            ran_out: None,
             error: Some(huge),
             ..done
         };

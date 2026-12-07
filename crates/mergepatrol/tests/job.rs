@@ -598,6 +598,7 @@ async fn a_review_since_an_approval_names_only_the_queues_commits() {
         since: Some(approved),
         reviewed: None,
         depth: mergepatrol_core::Depth::Standard,
+        max_turns: None,
     };
     let result = executor
         .run("t6", &spec, &tmp.path().join("out"))
@@ -633,6 +634,7 @@ async fn review_prompt_after(
         since: None,
         reviewed: Some(reviewed.into()),
         depth: mergepatrol_core::Depth::Standard,
+        max_turns: None,
     };
     let result = executor.run("t7", &spec, &tmp.join("out")).await.unwrap();
     assert!(matches!(result.outcome, JobOutcome::Done), "{result:?}");
@@ -730,6 +732,7 @@ async fn a_review_writes_what_the_agent_found_with_the_code_it_is_about() {
         since: None,
         reviewed: None,
         depth: mergepatrol_core::Depth::Standard,
+        max_turns: None,
     };
     let out = tmp.path().join("out");
     // The fake CLI echoes its answer, so one line: `echo` would break a `\n`.
@@ -807,6 +810,7 @@ async fn evidence_counts_only_once_the_job_saw_it_fail() {
         since: None,
         reviewed: None,
         depth: mergepatrol_core::Depth::Standard,
+        max_turns: None,
     };
     let change = |title: &str, evidence: serde_json::Value| {
         serde_json::json!({
@@ -888,6 +892,7 @@ async fn a_review_the_agent_cannot_give_fails_and_says_why() {
         since: None,
         reviewed: None,
         depth: mergepatrol_core::Depth::Standard,
+        max_turns: None,
     };
     let out = tmp.path().join("out");
     let result = with_fake_claude(tmp.path(), "Looks good to me!")
@@ -899,6 +904,37 @@ async fn a_review_the_agent_cannot_give_fails_and_says_why() {
     };
     assert!(reason.contains("not JSON"), "{reason}");
     assert_eq!(result.events.last().unwrap().kind, "unreviewed");
+}
+
+#[tokio::test]
+async fn a_review_enforces_the_turn_limit_from_the_orchestrator() {
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    let (head, trunk) = remote(&origin, "feature.txt", "other.txt");
+    let mut spec = spec(&origin, &head, &trunk);
+    spec.resolver.api = Some(ApiAccess {
+        base_url: "http://127.0.0.1:9".into(),
+        token: "job-token".into(),
+        on_plan: false,
+    });
+    spec.task = Task::Review {
+        answered: Vec::new(),
+        sent_back: Vec::new(),
+        since: None,
+        reviewed: None,
+        depth: mergepatrol_core::Depth::Standard,
+        max_turns: Some(0),
+    };
+
+    let result = with_fake_claude(tmp.path(), r#"{"summary":"s","findings":[]}"#)
+        .run("review-limit", &spec, &tmp.path().join("out"))
+        .await
+        .unwrap();
+    let JobOutcome::OverTurns { reason } = result.outcome else {
+        panic!("{result:?}")
+    };
+    assert!(reason.contains("Claude went over 0 turns"), "{reason}");
 }
 
 /// The same clean rebase, in a container from the job image, through `DockerExecutor`.
