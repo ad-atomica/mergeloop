@@ -224,21 +224,21 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let url =
-        reqwest::Url::parse(value.trim()).with_context(|| format!("{value:?} is not a URL"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
-        bail!("{value:?} is not an http or https URL");
-    }
+    // The value is not repeated in the errors: it may hold a password.
+    let url = reqwest::Url::parse(value.trim()).context("not a URL")?;
     if !url.username().is_empty()
         || url.password().is_some()
         || url.query().is_some()
         || url.fragment().is_some()
     {
-        bail!("{value:?}: give the scheme, host, port and path only");
+        bail!("give the scheme, host, port and path only");
     }
-    let v1 = |s: &str| s.eq_ignore_ascii_case("v1");
-    if url.path_segments().is_some_and(|mut s| s.any(v1)) {
-        bail!("{value:?} has /v1 in it: give the root, as the proxy adds /v1/responses");
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
+        bail!("not an http or https URL");
+    }
+    let path = url.path().trim_end_matches('/').to_ascii_lowercase();
+    if path.ends_with("/v1") || path.ends_with("/v1/responses") {
+        bail!("{url} ends in /v1: give the root, as the proxy adds /v1/responses");
     }
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
@@ -269,15 +269,17 @@ mod tests {
             Some("http://litellm.litellm:4000")
         );
         assert_eq!(
-            parse(" https://gateway.example/openai ")
+            parse(" https://gateway.example/v1/acct/openai ")
                 .unwrap()
                 .as_deref(),
-            Some("https://gateway.example/openai")
+            Some("https://gateway.example/v1/acct/openai")
         );
+        let secret = parse("http://user:hunter2@litellm:4000").unwrap_err();
+        assert!(!format!("{secret:#}").contains("hunter2"));
         for bad in [
             "http://litellm:4000/v1",
             "http://litellm:4000/V1/",
-            "http://litellm:4000/v1/responses",
+            "http://litellm:4000/v1/responses/",
             "http://litellm:4000?x=1",
             "http://user:pass@litellm:4000",
             "litellm:4000",

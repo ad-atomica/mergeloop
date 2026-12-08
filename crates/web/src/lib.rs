@@ -2029,7 +2029,9 @@ mod tests {
         let body = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .unwrap();
-        assert!(String::from_utf8_lossy(&body).contains(&root));
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("the API that serves OpenAI's"), "{body}");
+        assert!(!body.contains(&root), "{body}");
 
         let res = send(&router, set("sk-litellm-1234")).await;
         assert_eq!(res.status(), StatusCode::OK);

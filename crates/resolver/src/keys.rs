@@ -28,8 +28,9 @@ pub async fn check_api_key(provider: Provider, key: &str, root: Option<&str>) ->
             .header("anthropic-version", "2023-06-01"),
         Provider::OpenAi | Provider::OpenRouter => req.bearer_auth(key),
     };
+    // Not the root's URL: it may name an internal host, and this goes back to the caller.
     let name = match root {
-        Some(root) => format!("the {} API at {root}", provider.name()),
+        Some(_) => format!("the API that serves {}'s", provider.name()),
         None => format!("the {} API", provider.name()),
     };
     let res = req
