@@ -239,7 +239,7 @@ pub(crate) static ROUTES: &[Route] = &[
     route!(GET "/api/w/{id}/settings", api::settings, tool!("get_settings", Reads,
         "The workspace's model API keys and ChatGPT login: which are set, and when. Never the keys themselves. Needs a MergeLoop sign-in.")),
     route!(PUT "/api/w/{id}/settings/api-keys/{provider}", api::set_api_key, tool!("set_api_key", Writes,
-        "Sets the workspace's API key for a model provider, once the provider takes it. An OpenAI key is stored unchecked when MergeLoop sends OpenAI API requests to another API. Needs a MergeLoop sign-in.",
+        "Sets the workspace's API key for a model provider, once the provider takes it. An OpenAI key is checked with the API that MergeLoop sends OpenAI API requests to, when that is another. Needs a MergeLoop sign-in.",
         arg("value", Ty::Str, "The key."))),
     route!(DELETE "/api/w/{id}/settings/api-keys/{provider}", api::delete_api_key, tool!("delete_api_key", Destroys,
         "Removes the workspace's API key for a model provider. Needs a MergeLoop sign-in.")),

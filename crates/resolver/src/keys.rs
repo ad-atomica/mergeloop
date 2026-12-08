@@ -13,27 +13,30 @@ pub enum KeyCheck {
     Invalid(String),
 }
 
-/// Asks `provider` whether `key` works, with the cheapest call it has.
-pub async fn check_api_key(provider: Provider, key: &str) -> Result<KeyCheck> {
-    let http = reqwest::Client::new();
+/// Asks `provider` whether `key` works, with the cheapest call it has. `root`, without `/v1`,
+/// is another API that serves the provider's, such as a LiteLLM proxy for OpenAI's.
+pub async fn check_api_key(provider: Provider, key: &str, root: Option<&str>) -> Result<KeyCheck> {
+    let (default_root, path) = match provider {
+        Provider::Anthropic => ("https://api.anthropic.com", "/v1/models?limit=1"),
+        Provider::OpenAi => ("https://api.openai.com", "/v1/models"),
+        Provider::OpenRouter => ("https://openrouter.ai/api", "/v1/key"),
+    };
+    let req = reqwest::Client::new().get(format!("{}{path}", root.unwrap_or(default_root)));
     let req = match provider {
-        Provider::Anthropic => http
-            .get("https://api.anthropic.com/v1/models?limit=1")
+        Provider::Anthropic => req
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01"),
-        Provider::OpenAi => http
-            .get("https://api.openai.com/v1/models")
-            .bearer_auth(key),
-        Provider::OpenRouter => http
-            .get("https://openrouter.ai/api/v1/key")
-            .bearer_auth(key),
+        Provider::OpenAi | Provider::OpenRouter => req.bearer_auth(key),
     };
-    let name = provider.name();
+    let name = match root {
+        Some(root) => format!("the {} API at {root}", provider.name()),
+        None => format!("the {} API", provider.name()),
+    };
     let res = req
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .with_context(|| format!("could not reach the {name} API"))?;
+        .with_context(|| format!("could not reach {name}"))?;
     let status = res.status();
     if status.is_success() {
         return Ok(KeyCheck::Valid);
@@ -45,6 +48,6 @@ pub async fn check_api_key(provider: Provider, key: &str) -> Result<KeyCheck> {
         .to_owned();
     match status.as_u16() {
         401 | 403 => Ok(KeyCheck::Invalid(message)),
-        _ => bail!("the {name} API answered {status}: {message}"),
+        _ => bail!("{name} answered {status}: {message}"),
     }
 }

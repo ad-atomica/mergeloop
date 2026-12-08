@@ -35,7 +35,7 @@ pub struct Config {
     pub job_proxy_bind: Option<SocketAddr>,
     /// Another Responses API in place of OpenAI's, such as a LiteLLM proxy: the root, without
     /// `/v1`. The proxy sends the agents' OpenAI API requests there, with the workspace's OpenAI
-    /// key, which OpenAI then cannot check. A ChatGPT login still goes to ChatGPT.
+    /// key, which the dashboard checks there. A ChatGPT login still goes to ChatGPT.
     pub openai_upstream: Option<String>,
     /// The PostHog project key. Product analytics are off without it, as when self-hosted.
     pub posthog_key: Option<String>,
@@ -224,15 +224,23 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    let root = value.trim_end_matches('/');
-    let url = reqwest::Url::parse(root).with_context(|| format!("{value:?} is not a URL"))?;
-    if !matches!(url.scheme(), "http" | "https") {
+    let url =
+        reqwest::Url::parse(value.trim()).with_context(|| format!("{value:?} is not a URL"))?;
+    if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
         bail!("{value:?} is not an http or https URL");
     }
-    if root.ends_with("/v1") {
-        bail!("{value:?} ends in /v1: give the root, as the proxy adds /v1/responses");
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        bail!("{value:?}: give the scheme, host, port and path only");
     }
-    Ok(Some(root.to_owned()))
+    let v1 = |s: &str| s.eq_ignore_ascii_case("v1");
+    if url.path_segments().is_some_and(|mut s| s.any(v1)) {
+        bail!("{value:?} has /v1 in it: give the root, as the proxy adds /v1/responses");
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
 /// Empty is unset: compose's `${X:-}` passes an empty variable.
@@ -260,8 +268,22 @@ mod tests {
             parse("http://litellm.litellm:4000/").unwrap().as_deref(),
             Some("http://litellm.litellm:4000")
         );
-        assert!(parse("http://litellm:4000/v1").is_err());
-        assert!(parse("litellm:4000").is_err());
-        assert!(parse("/").is_err());
+        assert_eq!(
+            parse(" https://gateway.example/openai ")
+                .unwrap()
+                .as_deref(),
+            Some("https://gateway.example/openai")
+        );
+        for bad in [
+            "http://litellm:4000/v1",
+            "http://litellm:4000/V1/",
+            "http://litellm:4000/v1/responses",
+            "http://litellm:4000?x=1",
+            "http://user:pass@litellm:4000",
+            "litellm:4000",
+            "/",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 }

@@ -207,7 +207,7 @@ async fn orchestrator() -> Result<()> {
         analytics,
         billing,
         chatgpt: Default::default(),
-        check_openai_keys: ctx.config.openai_upstream.is_none(),
+        openai_upstream: ctx.config.openai_upstream.clone(),
     };
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let queues = tokio::spawn(queue::lead(ctx.clone(), pg, stopped));
