@@ -63,6 +63,9 @@ pub struct WebConfig {
     pub billing: Option<Arc<Billing>>,
     /// OpenAI's sign-in, for ChatGPT logins.
     pub chatgpt: ChatGptAuth,
+    /// Checks an OpenAI key with OpenAI before storing it. Off when the agents' OpenAI requests
+    /// go to another API, whose keys OpenAI does not know.
+    pub check_openai_keys: bool,
 }
 
 #[derive(Clone)]
@@ -78,6 +81,7 @@ struct AppState {
     analytics: Analytics,
     billing: Option<Arc<Billing>>,
     chatgpt: ChatGptAuth,
+    check_openai_keys: bool,
     /// What GitHub said lately of the tokens MCP calls come with.
     seen: Arc<auth::Seen>,
     /// The `/api/v1` calls each caller has left.
@@ -129,6 +133,7 @@ fn state(
         analytics: config.analytics,
         billing: config.billing,
         chatgpt: config.chatgpt,
+        check_openai_keys: config.check_openai_keys,
         seen: Arc::default(),
         budgets: Arc::default(),
         github: GitHub::default(),
@@ -381,6 +386,7 @@ mod tests {
             analytics: Analytics::default(),
             billing: None,
             chatgpt: ChatGptAuth::default(),
+            check_openai_keys: true,
         }
     }
 
@@ -1983,6 +1989,37 @@ mod tests {
 
         let removed = settings(send(&router, call("DELETE", "")).await).await;
         assert!(removed["login"].is_null());
+    }
+
+    /// With another API in place of OpenAI's, such as LiteLLM, OpenAI does not know the key: it
+    /// is stored without asking OpenAI.
+    #[sqlx::test(migrations = false)]
+    async fn an_openai_key_for_another_api_is_stored_unchecked(pool: PgPool) {
+        let config = WebConfig {
+            check_openai_keys: false,
+            ..web_config(None, Arc::default())
+        };
+        let (router, cookie) = with_config(pool, config).await;
+        let req = Request::builder()
+            .method("PUT")
+            .uri("/api/w/1/settings/api-keys/openai")
+            .header("cookie", &cookie)
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"value":"sk-litellm-1234"}"#))
+            .unwrap();
+        let res = send(&router, req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let openai = settings["api_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["provider"]["id"] == "openai")
+            .unwrap();
+        assert_eq!(openai["key"]["hint"], "1234");
     }
 
     /// A router whose session "old" holds the GitHub token `ghu_x`, and GitHub as if it had

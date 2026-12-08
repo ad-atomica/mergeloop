@@ -168,7 +168,7 @@ GitHub webhooks wake a queue as soon as something changes, but GitHub only deliv
    2. Create the GitHub App. GitHub creates it with the permissions MergeLoop needs. If the button does nothing, the name is taken, even by an App you deleted: change it.
    3. Install the App on your organization or account, and choose its repos. GitHub sends you back to sign in.
    4. In **Repos**, set up the repos to queue. Each gets a PR that adds its config file: see [Repo settings](#repo-settings). Merge it, and the repo queues.
-   5. In **Settings**, add your Anthropic or OpenAI API key. MergeLoop checks it with the provider, then stores it encrypted. Create a key for MergeLoop alone, with a spend limit (for Anthropic, in a workspace with one), so a leaked key costs at most the limit. For OpenAI, you can **Sign in with ChatGPT** instead, and Codex runs on your ChatGPT plan. MergeLoop signs in the way the Codex CLI does, which OpenAI does not support for other apps and could stop at any time: keep an API key to switch back to.
+   5. In **Settings**, add your Anthropic or OpenAI API key. MergeLoop checks it with the provider, then stores it encrypted (an OpenAI key unchecked, with `MERGEPATROL_OPENAI_UPSTREAM` set). Create a key for MergeLoop alone, with a spend limit (for Anthropic, in a workspace with one), so a leaked key costs at most the limit. For OpenAI, you can **Sign in with ChatGPT** instead, and Codex runs on your ChatGPT plan. MergeLoop signs in the way the Codex CLI does, which OpenAI does not support for other apps and could stop at any time: keep an API key to switch back to.
 
 4. Add the `mergeloop` label to a PR to queue it. MergeLoop creates the queue labels on each repo it queues.
 
@@ -631,6 +631,7 @@ In production the job containers use gVisor (`runsc`) on a network that cannot r
 | `MERGEPATROL_JOB_RESOLV_CONF` | Docker's default | A file on the Docker host, mounted as the jobs' `/etc/resolv.conf`. `/etc/mergepatrol/job-resolv.conf` on the sandbox network |
 | `MERGEPATROL_JOB_PROXY_URL` | `MERGEPATROL_PUBLIC_URL` | Where jobs reach the orchestrator: its model API proxy, and a GKE sandbox's link. `http://10.213.0.1:8081` on the sandbox network |
 | `MERGEPATROL_JOB_PROXY_BIND` | None | A second listener that serves only what jobs use, for jobs that cannot reach the dashboard's. `0.0.0.0:8081` in `compose.yml` |
+| `MERGEPATROL_OPENAI_UPSTREAM` | OpenAI's API | Another Responses API that the proxy sends Codex's requests to, with the workspace's OpenAI key: a LiteLLM proxy, for example. The root, without `/v1`: `http://litellm:4000`. The dashboard then stores an OpenAI key without checking it, since OpenAI does not know it: replace the workspace's OpenAI key whenever you set or unset this. A workspace signed in to ChatGPT still runs Codex on its plan, through ChatGPT, not this API |
 | `MERGEPATROL_JOB_MEMORY` | `4g` | Memory limit per job |
 | `MERGEPATROL_JOB_CPUS` | `2` | CPU limit per job |
 

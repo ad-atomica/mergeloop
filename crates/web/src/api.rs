@@ -2679,7 +2679,7 @@ fn provider(id: &str) -> Result<Provider, ApiError> {
 }
 
 /// Checks the key with its provider before it stores it, so a typo fails here and not in a
-/// rebase.
+/// rebase. Not an OpenAI key when another API serves OpenAI's requests: OpenAI does not know it.
 pub(crate) async fn set_api_key(
     State(app): State<AppState>,
     caller: Caller,
@@ -2692,15 +2692,17 @@ pub(crate) async fn set_api_key(
     if key.is_empty() {
         return Err(ApiError::bad_request("the key is empty"));
     }
-    match check_api_key(provider, key).await {
-        Ok(KeyCheck::Valid) => {}
-        Ok(KeyCheck::Invalid(why)) => {
-            return Err(ApiError::Status(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("{} rejected the key: {why}", provider.name()),
-            ));
+    if provider != Provider::OpenAi || app.check_openai_keys {
+        match check_api_key(provider, key).await {
+            Ok(KeyCheck::Valid) => {}
+            Ok(KeyCheck::Invalid(why)) => {
+                return Err(ApiError::Status(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("{} rejected the key: {why}", provider.name()),
+                ));
+            }
+            Err(e) => return Err(ApiError::Status(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
         }
-        Err(e) => return Err(ApiError::Status(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
     }
     app.vault
         .set(Scope::Installation(id), api_key_secret(provider), key)
