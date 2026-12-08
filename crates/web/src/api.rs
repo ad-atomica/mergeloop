@@ -2699,14 +2699,7 @@ pub(crate) async fn set_api_key(
     match check_api_key(provider, key, root).await {
         Ok(KeyCheck::Valid) => {}
         Ok(KeyCheck::Invalid(why)) => {
-            let who = match root {
-                Some(_) => format!("the API that serves {}'s", provider.name()),
-                None => provider.name().to_owned(),
-            };
-            return Err(ApiError::Status(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("{who} rejected the key: {why}"),
-            ));
+            return Err(ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, why));
         }
         Err(e) => return Err(ApiError::Status(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
     }

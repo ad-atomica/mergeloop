@@ -238,7 +238,7 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     }
     let path = url.path().trim_end_matches('/').to_ascii_lowercase();
     if path.ends_with("/v1") || path.ends_with("/v1/responses") {
-        bail!("{url} ends in /v1: give the root, as the proxy adds /v1/responses");
+        bail!("{url} ends in /v1 or /v1/responses: give the root, as the proxy adds /v1/responses");
     }
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
