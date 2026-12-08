@@ -16,7 +16,8 @@ pub enum KeyCheck {
 
 /// Asks `provider` whether `key` works, with the cheapest call it has. `root`, without `/v1`,
 /// is another API that serves the provider's, such as a LiteLLM proxy for OpenAI's. What it says
-/// goes back to the caller, so it never names `root`, which may be an internal host.
+/// goes back to the caller, so its own words never name `root`, which may be an internal host;
+/// the API's own error message is passed on as it is.
 pub async fn check_api_key(provider: Provider, key: &str, root: Option<&str>) -> Result<KeyCheck> {
     let (default_root, path) = match provider {
         Provider::Anthropic => ("https://api.anthropic.com", "/v1/models?limit=1"),
@@ -44,7 +45,8 @@ pub async fn check_api_key(provider: Provider, key: &str, root: Option<&str>) ->
         Ok(res) => res,
         // Its errors name the URL, and their causes may name the host.
         Err(e) if root.is_some() => {
-            tracing::warn!(error = %e, "could not reach {api}");
+            let error = format!("{:#}", anyhow::Error::from(e));
+            tracing::warn!(%error, "could not reach {api}");
             bail!("could not reach {api}: the server's log says why");
         }
         Err(e) => return Err(e).with_context(|| format!("could not reach {api}")),
