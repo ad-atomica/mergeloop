@@ -170,28 +170,13 @@ impl SignedIn {
         repo: &RepoName,
     ) -> Result<bool, ApiError> {
         let token = self.github_token(state)?;
-        let key = (hash(&token), repo.clone());
-        if state.seen.writers.get(&key).is_some() {
-            return Ok(true);
+        match may_push(state, &token, repo).await {
+            Err(e) if e.is::<Revoked>() => Err(ApiError::Status(
+                StatusCode::UNAUTHORIZED,
+                "Sign in again first.".into(),
+            )),
+            may => Ok(may?),
         }
-        match state
-            .github
-            .as_user(&token)?
-            .can_write(&repo.to_string())
-            .await
-        {
-            // Only a yes is kept: one just given push access need not wait.
-            Ok(true) => state.seen.writers.put(key, ()),
-            Ok(false) => return Ok(false),
-            Err(e) if e.is::<Revoked>() => {
-                return Err(ApiError::Status(
-                    StatusCode::UNAUTHORIZED,
-                    "Sign in again first.".into(),
-                ));
-            }
-            Err(e) => return Err(e.into()),
-        }
-        Ok(true)
     }
 
     /// Refuses workspaces the user cannot access.
@@ -359,8 +344,29 @@ impl Caller {
         }
     }
 
-    /// The workspace, for a call that changes how one of its repos is run: a user's, or one
-    /// whose repo a GitHub token's user administers.
+    /// The workspace, for a call that has MergeLoop push to one of its repos: one whose repo
+    /// GitHub says the caller may push to.
+    pub(crate) async fn repo_writer(
+        &self,
+        state: &AppState,
+        id: u64,
+        repo: &RepoName,
+    ) -> Result<u64, ApiError> {
+        let id = self.repo(state, id, repo).await?;
+        let token = self.github_token(state)?;
+        match may_push(state, &token, repo).await {
+            Ok(true) => Ok(id),
+            Ok(false) => Err(ApiError::Status(
+                StatusCode::FORBIDDEN,
+                format!("You need push access to {repo} for this."),
+            )),
+            Err(e) if e.is::<Revoked>() => Err(self.revoked()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// The workspace, for a call that changes how one of its repos is run: one whose repo
+    /// GitHub says the caller administers.
     pub(crate) async fn repo_admin(
         &self,
         state: &AppState,
@@ -368,21 +374,19 @@ impl Caller {
         repo: &RepoName,
     ) -> Result<u64, ApiError> {
         let id = self.repo(state, id, repo).await?;
-        let Self::Token(token) = self else {
-            return Ok(id);
-        };
-        let key = (hash(token), repo.clone());
+        let token = self.github_token(state)?;
+        let key = (hash(&token), repo.clone());
         // Only a yes is kept: one just made admin need not wait.
         let admin = match state.seen.admins.get(&key) {
             Some(admin) => admin,
             None => match state
                 .github
-                .as_user(token)?
+                .as_user(&token)?
                 .can_admin(&repo.to_string())
                 .await
             {
                 Ok(admin) => admin,
-                Err(e) if e.is::<Revoked>() => return Err(token_refused()),
+                Err(e) if e.is::<Revoked>() => return Err(self.revoked()),
                 Err(e) => return Err(e.into()),
             },
         };
@@ -445,6 +449,16 @@ impl Caller {
         match self {
             Self::User(user) => user.github_token(state),
             Self::Token(token) => Ok(token.clone()),
+        }
+    }
+
+    /// GitHub no longer takes the caller's token.
+    fn revoked(&self) -> ApiError {
+        match self {
+            Self::User(_) => {
+                ApiError::Status(StatusCode::UNAUTHORIZED, "Sign in again first.".into())
+            }
+            Self::Token(_) => token_refused(),
         }
     }
 
@@ -577,6 +591,25 @@ async fn token_works(state: &AppState, token: &str) -> Result<bool, ApiError> {
     }
     state.seen.tokens.put(key, ());
     Ok(true)
+}
+
+/// Whether GitHub says `token`'s user may push to `repo`, as it said within `SEEN_FOR`.
+/// `Revoked` when GitHub does not take the token.
+async fn may_push(state: &AppState, token: &str, repo: &RepoName) -> anyhow::Result<bool> {
+    let key = (hash(token), repo.clone());
+    if state.seen.writers.get(&key).is_some() {
+        return Ok(true);
+    }
+    let may = state
+        .github
+        .as_user(token)?
+        .can_write(&repo.to_string())
+        .await?;
+    // Only a yes is kept: one just given push access need not wait.
+    if may {
+        state.seen.writers.put(key, ());
+    }
+    Ok(may)
 }
 
 fn no_repo(repo: &RepoName) -> ApiError {

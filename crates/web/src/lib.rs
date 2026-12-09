@@ -1534,7 +1534,10 @@ mod tests {
 
     #[sqlx::test(migrations = false)]
     async fn a_repo_with_a_slash_in_its_owner_is_refused(pool: PgPool) {
-        let (router, cookie) = signed_in(pool).await;
+        let state = signed_in_state(pool, web_config(None, Arc::default())).await;
+        let admin = RepoName::parse("o/y").unwrap();
+        state.seen.assume_admin("ghu_tok", &admin, true);
+        let (router, cookie) = (serve(state), "mp_session=tok".to_owned());
         let put = |path: &str| {
             Request::put(path)
                 .header("cookie", &cookie)
@@ -2717,6 +2720,216 @@ mod tests {
             calls.contains(&"ghp_admin /repos/o/r".to_owned()),
             "{calls:?}"
         );
+    }
+
+    /// A GitHub where `o/r` has no config file and no skill, which opens the PRs MergeLoop
+    /// proposes, and each caller's rights on `o/r`: Ada's session (`tok`) and `ghp_admin`
+    /// administer it, `ghp_push` may push, and Bob's session (`reader`) and `ghp_read` only read
+    /// it. Each request as `METHOD token path`, but the installation's token being minted.
+    async fn rights_router(pool: PgPool, config: Option<&'static str>) -> (Router, Calls) {
+        let calls: Calls = Arc::default();
+        let heard = calls.clone();
+        let github = fake::github(move |call| {
+            heard
+                .lock()
+                .push(format!("{} {} {}", call.method, call.token, call.path));
+            let rights = |push: bool, admin: bool| {
+                let body = serde_json::json!({ "permissions": { "push": push, "admin": admin } });
+                (200, body.to_string())
+            };
+            let head = serde_json::json!({ "name": "main", "target": { "oid": "trunk" } });
+            match (call.method, call.token, call.path) {
+                (_, _, "/rate_limit") => (200, "{}".into()),
+                ("GET", "ghu_tok" | "ghp_admin", "/repos/o/r") => rights(true, true),
+                ("GET", "ghp_push", "/repos/o/r") => rights(true, false),
+                ("GET", "ghu_reader" | "ghp_read", "/repos/o/r") => rights(false, false),
+                ("GET", _, "/repos/o/r/installation") => (200, r#"{"id":1}"#.into()),
+                ("POST", fake::INSTALLATION_TOKEN, "/graphql") => {
+                    let mut head = head.clone();
+                    if call.body.contains("c0: file(") {
+                        let text = config.map(|t| serde_json::json!({ "object": { "text": t } }));
+                        head["target"]["c0"] = text.into();
+                    }
+                    let repo = serde_json::json!({
+                        "defaultBranchRef": head, "pullRequests": { "nodes": [] },
+                    });
+                    (
+                        200,
+                        serde_json::json!({ "data": { "repository": repo } }).to_string(),
+                    )
+                }
+                ("GET", fake::INSTALLATION_TOKEN, p) if p.starts_with("/repos/o/r/pulls?") => {
+                    (200, "[]".into())
+                }
+                ("GET", fake::INSTALLATION_TOKEN, "/repos/o/r/git/commits/trunk") => {
+                    (200, r#"{"tree":{"sha":"tree"}}"#.into())
+                }
+                ("POST", fake::INSTALLATION_TOKEN, p) if p.starts_with("/repos/o/r/git/") => {
+                    (201, r#"{"sha":"new"}"#.into())
+                }
+                ("PATCH", fake::INSTALLATION_TOKEN, p) if p.starts_with("/repos/o/r/git/refs/") => {
+                    (200, "{}".into())
+                }
+                ("POST", fake::INSTALLATION_TOKEN, "/repos/o/r/pulls") => (
+                    201,
+                    r#"{"number":9,"html_url":"https://github.com/o/r/pull/9"}"#.into(),
+                ),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+        let config = web_config(Some(app(None)), Arc::default());
+        let mut state = signed_in_state(pool, config).await;
+        state.github = github;
+        sign_in(&state, "reader", "bob", "ghu_reader").await;
+        (serve(state), calls)
+    }
+
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    /// The calls that change something on GitHub: all but reads, and GraphQL's queries.
+    fn writes(calls: &Calls) -> Vec<String> {
+        calls
+            .lock()
+            .iter()
+            .filter(|c| !c.starts_with("GET ") && !c.starts_with("POST t /graphql"))
+            .cloned()
+            .collect()
+    }
+
+    /// `method` on `path`, with `auth` as a cookie (`mp_session=…`) or a bearer token: its status
+    /// and its text.
+    async fn call_as(
+        router: &Router,
+        method: &str,
+        path: &str,
+        auth: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let header = match auth.strip_prefix("mp_session=") {
+            Some(_) => ("cookie", auth.to_owned()),
+            None => ("authorization", format!("Bearer {auth}")),
+        };
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header.0, header.1)
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        let res = send(router, req).await;
+        (res.status(), text_of(res).await)
+    }
+
+    const ADA: &str = "mp_session=tok";
+    const BOB: &str = "mp_session=reader";
+
+    /// The routes that have MergeLoop push a branch and open a PR in a repo.
+    const PROPOSALS: [(&str, &str); 3] = [
+        ("PUT", "/api/w/1/repos/o/r/config"),
+        ("POST", "/api/w/1/repos/o/r/skill"),
+        ("POST", "/api/w/1/repos/o/r/update"),
+    ];
+
+    #[sqlx::test(migrations = false)]
+    async fn a_proposal_needs_push_access_and_one_without_writes_nothing(pool: PgPool) {
+        let (store, _) = store_and_vault(pool.clone()).await;
+        // A config file MergeLoop would write otherwise, so `update` has a PR to open.
+        let (router, calls) = rights_router(pool, Some("batch_size: 8\n")).await;
+        store
+            .set_repo_enabled(1, &RepoName::parse("o/r").unwrap(), Some(true))
+            .await
+            .unwrap();
+        let (status, config) =
+            call_as(&router, "GET", "/api/w/1/repos/o/r/config", BOB, None).await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        let settings: serde_json::Value = serde_json::from_str(&config).unwrap();
+        let body = |method: &str| (method == "PUT").then(|| settings["settings"].clone());
+
+        // Bob reads the repo, so he reads what the routes would change, but may not push.
+        let (status, _) = call_as(&router, "GET", "/api/w/1/repos/o/r/skill", BOB, None).await;
+        assert_eq!(status, StatusCode::OK);
+        for (method, path) in PROPOSALS {
+            calls.lock().clear();
+            let (status, text) = call_as(&router, method, path, BOB, body(method)).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}: {text}");
+            assert_eq!(text, "You need push access to o/r for this.");
+            assert_eq!(
+                *calls.lock(),
+                ["GET ghu_reader /repos/o/r"],
+                "{method} {path} asks GitHub, as Bob, and nothing more"
+            );
+        }
+
+        // A GitHub token is refused, as for any call across a workspace, before GitHub hears
+        // of it.
+        for token in ["ghp_read", "ghp_push"] {
+            for (method, path) in PROPOSALS {
+                calls.lock().clear();
+                let (status, text) = call_as(&router, method, path, token, body(method)).await;
+                assert_eq!(
+                    status,
+                    StatusCode::FORBIDDEN,
+                    "{token} {method} {path}: {text}"
+                );
+                assert!(text.contains("spans a workspace"), "{text}");
+                assert_eq!(
+                    writes(&calls),
+                    Vec::<String>::new(),
+                    "{token} {method} {path}"
+                );
+            }
+        }
+
+        // Ada may push: each route opens its PR.
+        for (method, path) in PROPOSALS {
+            calls.lock().clear();
+            let (status, text) = call_as(&router, method, path, ADA, body(method)).await;
+            assert_eq!(status, StatusCode::OK, "{method} {path}: {text}");
+            assert!(
+                writes(&calls).contains(&"POST t /repos/o/r/pulls".to_owned()),
+                "{method} {path}: {text} {:?}",
+                calls.lock()
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn turning_a_repo_on_or_off_needs_admin_access_to_it(pool: PgPool) {
+        let (store, _) = store_and_vault(pool.clone()).await;
+        let (router, calls) = rights_router(pool, None).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let enabled = || async {
+            store
+                .repo_state(1, &repo)
+                .await
+                .unwrap()
+                .and_then(|s| s.enabled)
+        };
+        let set = |auth: &'static str| {
+            let body = serde_json::json!({ "enabled": true });
+            call_as(&router, "PUT", "/api/w/1/repos/o/r", auth, Some(body))
+        };
+
+        for auth in [BOB, "ghp_read", "ghp_push"] {
+            let (status, text) = set(auth).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{auth}: {text}");
+            assert_eq!(text, "You need admin access to o/r for this.");
+            assert_eq!(enabled().await, None, "{auth}");
+        }
+        assert!(
+            calls
+                .lock()
+                .contains(&"GET ghu_reader /repos/o/r".to_owned())
+        );
+
+        for auth in [ADA, "ghp_admin"] {
+            store.set_repo_enabled(1, &repo, None).await.unwrap();
+            let (status, text) = set(auth).await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{auth}: {text}");
+            assert_eq!(enabled().await, Some(true), "{auth}");
+        }
+        assert!(calls.lock().contains(&"GET ghu_tok /repos/o/r".to_owned()));
     }
 
     #[sqlx::test(migrations = false)]
