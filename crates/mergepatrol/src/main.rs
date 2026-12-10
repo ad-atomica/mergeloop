@@ -117,7 +117,12 @@ async fn orchestrator() -> Result<()> {
     };
 
     let mailbox = Arc::new(Mailbox::default());
-    let proxy = Arc::new(ApiProxy::new(Upstreams::default()));
+    let mut upstreams = Upstreams::default();
+    if let Some(url) = &config.openai_upstream {
+        tracing::info!(%url, "OpenAI API requests go to another API, ChatGPT logins still to ChatGPT");
+        upstreams.openai = url.clone();
+    }
+    let proxy = Arc::new(ApiProxy::new(upstreams));
     let executor: Arc<dyn Executor> = match &config.executor {
         ExecutorConfig::Local => {
             tracing::warn!("jobs run as local processes, without a sandbox");
@@ -202,6 +207,7 @@ async fn orchestrator() -> Result<()> {
         analytics,
         billing,
         chatgpt: Default::default(),
+        openai_upstream: ctx.config.openai_upstream.clone(),
     };
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let queues = tokio::spawn(queue::lead(ctx.clone(), pg, stopped));

@@ -63,6 +63,9 @@ pub struct WebConfig {
     pub billing: Option<Arc<Billing>>,
     /// OpenAI's sign-in, for ChatGPT logins.
     pub chatgpt: ChatGptAuth,
+    /// Another API that serves OpenAI's, such as a LiteLLM proxy: the root, without `/v1`. An
+    /// OpenAI key is checked there.
+    pub openai_upstream: Option<String>,
 }
 
 #[derive(Clone)]
@@ -78,6 +81,7 @@ struct AppState {
     analytics: Analytics,
     billing: Option<Arc<Billing>>,
     chatgpt: ChatGptAuth,
+    openai_upstream: Option<Arc<str>>,
     /// What GitHub said lately of the tokens MCP calls come with.
     seen: Arc<auth::Seen>,
     /// The `/api/v1` calls each caller has left.
@@ -129,6 +133,7 @@ fn state(
         analytics: config.analytics,
         billing: config.billing,
         chatgpt: config.chatgpt,
+        openai_upstream: config.openai_upstream.map(Into::into),
         seen: Arc::default(),
         budgets: Arc::default(),
         github: GitHub::default(),
@@ -381,6 +386,7 @@ mod tests {
             analytics: Analytics::default(),
             billing: None,
             chatgpt: ChatGptAuth::default(),
+            openai_upstream: None,
         }
     }
 
@@ -1983,6 +1989,63 @@ mod tests {
 
         let removed = settings(send(&router, call("DELETE", "")).await).await;
         assert!(removed["login"].is_null());
+    }
+
+    /// With another API in place of OpenAI's, such as LiteLLM, an OpenAI key is checked there:
+    /// OpenAI does not know it.
+    #[sqlx::test(migrations = false)]
+    async fn an_openai_key_is_checked_with_the_api_that_serves_openais(pool: PgPool) {
+        // Answers as LiteLLM does: 401 for a key it does not know.
+        let upstream = Router::new().fallback(
+            |uri: axum::http::Uri, headers: axum::http::HeaderMap| async move {
+                let auth = headers["authorization"].to_str().unwrap();
+                match (uri.path(), auth) {
+                    ("/v1/models", "Bearer sk-litellm-1234") => StatusCode::OK,
+                    ("/v1/models", _) => StatusCode::UNAUTHORIZED,
+                    _ => StatusCode::NOT_FOUND,
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, upstream).into_future());
+        let config = WebConfig {
+            openai_upstream: Some(root.clone()),
+            ..web_config(None, Arc::default())
+        };
+        let (router, cookie) = with_config(pool, config).await;
+        let set = |key: &str| {
+            Request::builder()
+                .method("PUT")
+                .uri("/api/w/1/settings/api-keys/openai")
+                .header("cookie", &cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({ "value": key }).to_string()))
+                .unwrap()
+        };
+
+        let res = send(&router, set("sk-litellm-typo")).await;
+        assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("the API that serves OpenAI's"), "{body}");
+        assert!(!body.contains(&root), "{body}");
+
+        let res = send(&router, set("sk-litellm-1234")).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let openai = settings["api_keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["provider"]["id"] == "openai")
+            .unwrap();
+        assert_eq!(openai["key"]["hint"], "1234");
     }
 
     /// A router whose session "old" holds the GitHub token `ghu_x`, and GitHub as if it had

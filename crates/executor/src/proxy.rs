@@ -83,7 +83,8 @@ pub enum Credential {
     },
 }
 
-/// Where each provider's APIs are. Others in tests.
+/// Where each provider's APIs are. Others in tests, and OpenAI's another Responses API when
+/// `MERGEPATROL_OPENAI_UPSTREAM` says so.
 #[derive(Clone)]
 pub struct Upstreams {
     pub anthropic: String,

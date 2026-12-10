@@ -1831,6 +1831,7 @@ fn ctx(store: Arc<Mem>) -> Ctx {
             executor: ExecutorConfig::Local,
             job_proxy_url: "http://localhost:8080".into(),
             job_proxy_bind: None,
+            openai_upstream: None,
             posthog_key: None,
             posthog_host: String::new(),
             stripe: None,

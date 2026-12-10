@@ -37,6 +37,7 @@ services:
       MERGEPATROL_JOB_CPUS: ${MERGEPATROL_JOB_CPUS:-}
       MERGEPATROL_JOB_PROXY_BIND: 0.0.0.0:8081
       MERGEPATROL_JOB_PROXY_URL: ${MERGEPATROL_JOB_PROXY_URL:-http://host.docker.internal:8081}
+      MERGEPATROL_OPENAI_UPSTREAM: ${MERGEPATROL_OPENAI_UPSTREAM:-}
     depends_on:
       postgres: { condition: service_healthy }
       job-image: { condition: service_started }

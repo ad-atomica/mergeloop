@@ -2679,7 +2679,7 @@ fn provider(id: &str) -> Result<Provider, ApiError> {
 }
 
 /// Checks the key with its provider before it stores it, so a typo fails here and not in a
-/// rebase.
+/// rebase. An OpenAI key is checked with the API that serves OpenAI's requests, when another does.
 pub(crate) async fn set_api_key(
     State(app): State<AppState>,
     caller: Caller,
@@ -2692,13 +2692,14 @@ pub(crate) async fn set_api_key(
     if key.is_empty() {
         return Err(ApiError::bad_request("the key is empty"));
     }
-    match check_api_key(provider, key).await {
+    let root = match provider {
+        Provider::OpenAi => app.openai_upstream.as_deref(),
+        _ => None,
+    };
+    match check_api_key(provider, key, root).await {
         Ok(KeyCheck::Valid) => {}
         Ok(KeyCheck::Invalid(why)) => {
-            return Err(ApiError::Status(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("{} rejected the key: {why}", provider.name()),
-            ));
+            return Err(ApiError::Status(StatusCode::UNPROCESSABLE_ENTITY, why));
         }
         Err(e) => return Err(ApiError::Status(StatusCode::BAD_GATEWAY, format!("{e:#}"))),
     }
