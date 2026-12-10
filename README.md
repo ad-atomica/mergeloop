@@ -637,11 +637,11 @@ In production the job containers use gVisor (`runsc`) on a network that cannot r
 
 The job image has git, the Claude and Codex CLIs, Rust, Go, Python with uv, and Node with pnpm and Bun, for the verify commands and for the agent, which regenerates a generated file that conflicts with the repo's own tools.
 
-No release has been published yet, so for now build both images from source with `docker compose up --build`. Once releases start, each one publishes the images, tagged with its version and `latest`: `ghcr.io/agent-labs-dev/mergeloop`, the orchestrator, `ghcr.io/agent-labs-dev/mergeloop-job`, and `ghcr.io/agent-labs-dev/mergeloop-kelos-job`, below. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/agent-labs-dev/mergeloop-job:<version>`.
+No release has been published yet, so for now build both images from source with `docker compose up --build`. Once releases start, each one publishes the images, tagged with its version and `latest`: `ghcr.io/ad-atomica/mergeloop`, the orchestrator, `ghcr.io/ad-atomica/mergeloop-job`, and `ghcr.io/ad-atomica/mergeloop-kelos-job`, below. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/ad-atomica/mergeloop-job:<version>`.
 
 ### As a Kelos Task
 
-The Kelos job image (`docker build --target kelos-job`) runs a job as a [Kelos](https://github.com/kelos-dev/kelos) Task, with the agent definition the Task gives it. A release publishes it as `ghcr.io/<owner>/<repo>-kelos-job`. It is the job image with Codex pinned to the version Kelos 0.65's own Codex image runs, and it runs as UID 61100, the user Kelos's images run as. Kelos sets no user on the agent container, so the image does.
+The Kelos job image (`docker build --target kelos-job`) runs a job as a [Kelos](https://github.com/kelos-dev/kelos) Task, with the agent definition the Task gives it. A release publishes it as `ghcr.io/ad-atomica/mergeloop-kelos-job`. It is the job image with Codex pinned to the version Kelos 0.65's own Codex image runs, and it runs as UID 61100, the user Kelos's images run as. Kelos sets no user on the agent container, so the image does.
 
 Kelos runs `/kelos_entrypoint.sh <prompt>`, from `deploy/kelos/kelos_entrypoint.sh`. The contract:
 
