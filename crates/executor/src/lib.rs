@@ -1,8 +1,10 @@
 //! Runs rebase jobs. A job runs the repo's code and an agent with a shell, so it is untrusted:
 //! in production each job gets its own gVisor container (`DockerExecutor`). `LocalExecutor`
 //! runs the job as a subprocess, for development. `RemoteExecutor` runs each job on another
-//! machine: a GKE sandbox, through `sandbox::SandboxLaunch`.
+//! machine: a GKE sandbox, through `sandbox::SandboxLaunch`, or a Kelos Task, through
+//! `kelos::KelosLaunch`.
 
+pub mod kelos;
 pub mod protocol;
 pub mod proxy;
 pub mod remote;

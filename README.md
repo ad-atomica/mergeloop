@@ -624,7 +624,7 @@ In production the job containers use gVisor (`runsc`) on a network that cannot r
 
 | Variable | Default | What it does |
 | --- | --- | --- |
-| `MERGEPATROL_EXECUTOR` | `local` | `docker` runs each job in a container. `agent-sandbox` runs it in a GKE sandbox: see [On GCP](#on-gcp). `local` runs it as a process, without isolation, for development |
+| `MERGEPATROL_EXECUTOR` | `local` | `docker` runs each job in a container. `agent-sandbox` runs it in a GKE sandbox: see [On GCP](#on-gcp). `kelos` runs each rebase or fix as a Kelos Task: see [Jobs as Kelos Tasks](#jobs-as-kelos-tasks). `local` runs it as a process, without isolation, for development |
 | `MERGEPATROL_JOB_IMAGE` | `mergepatrol-job:latest` | The job image (`docker build --target job`) |
 | `MERGEPATROL_JOB_RUNTIME` | Docker's default | `runsc` for gVisor |
 | `MERGEPATROL_JOB_NETWORK` | Docker's default | `mergepatrol-jobs`, from `deploy/sandbox-host.sh` |
@@ -662,6 +662,36 @@ This is the hosted MergeLoop at `https://mergeloop.ai`. It runs the public App [
 | `MERGEPATROL_SANDBOX_WARM_POOL` | The `SandboxWarmPool` that sandboxes are claimed from. `mergepatrol-job` by default |
 | `MERGEPATROL_POSTHOG_KEY` | The PostHog project key. Turns on product analytics (below) |
 | `MERGEPATROL_POSTHOG_HOST` | The PostHog host. `https://us.i.posthog.com` by default |
+
+### Jobs as Kelos Tasks
+
+With `MERGEPATROL_EXECUTOR=kelos`, each rebase or fix job runs as a [Kelos](https://github.com/kelos-dev/kelos) Task, made by a TaskSpawner that you own. It was built against Kelos 0.65.0. The Task's prompt is the job's link: through it, the job fetches its spec, and uploads its result and bundle. MergeLoop checks the bundle and pushes it as its App, as with every executor; the Task never pushes. MergeLoop's review can't run this way, since each spawner holds its own agent: turn it off. A review or question job fails with `no Kelos spawner for review`.
+
+The orchestrator runs in the same cluster. For each job it posts to Kelos's generic webhook, at the source of the spawner for the job's kind, and Kelos creates the Task. The orchestrator then reads the Task until it ends. It creates nothing in Kubernetes: its service account needs only `get` on `tasks.kelos.dev` in `MERGEPATROL_KELOS_NAMESPACE`, in a Role bound to it. Kelos's generic webhook has no signature check, so the network policy around it and the image's link check protect it.
+
+The contract with the spawners and the job image:
+
+- **The post.** `POST <MERGEPATROL_KELOS_WEBHOOK_URL>/webhook/<source>` with the JSON body `{"id": "<id>", "link": "<link>"}`, and nothing else. `<source>` is `MERGEPATROL_KELOS_SOURCE_REBASE` for a rebase and `MERGEPATROL_KELOS_SOURCE_FIX` for a fix of failed checks.
+- **The id.** MergeLoop's job id, cut to fit, then `-` and 8 random hex digits. Each launch gets a new one, a relaunch of the same job too: Kelos skips a Task name it already has, and still answers 200. The Task name `mergeloop-<id>` holds only lowercase letters, digits and `-`, in at most 63 characters, so Kelos keeps it as it is.
+- **The spawners.** One per source, in `MERGEPATROL_KELOS_NAMESPACE`, with `when.webhook.source: <source>`, `fieldMapping` `id: "$.id"` and `link: "$.link"`, `taskTemplate.nameTemplate: "mergeloop-{{.id}}"`, and the prompt the link alone: `promptTemplate: "{{.link}}"`.
+- **The link.** `<MERGEPATROL_JOB_PROXY_URL>/jobs/<token>`. It works once, for the one job, until the job ends. The job image's entrypoint refuses any link that isn't under its `MERGELOOP_JOB_URL`, so set that to match `MERGEPATROL_JOB_PROXY_URL`.
+- **The model.** The Task reaches the model through MergeLoop's proxy at `MERGEPATROL_JOB_PROXY_URL`, with the token in the job's spec, and never holds a model key.
+
+A job fails:
+
+- when the webhook answers other than 2xx;
+- when no Task `mergeloop-<id>` appears within a minute. Kelos makes the Task before it answers, but it also answers 200 and makes none when no spawner takes the source, or when the spawner is suspended, at its `maxConcurrency`, or filters the post out;
+- when the Task ends `Failed`, at the next look, within 10 seconds, with Kelos's message;
+- when the Task ends `Succeeded` without the job reporting its result.
+
+The orchestrator may not delete Tasks. So a job it cuts off, at the job timeout of 40 minutes or when its queue stops, runs on until the spawner's `activeDeadlineSeconds`. Its link and model token stop working at once. Give the spawners an `activeDeadlineSeconds` and a `ttlSecondsAfterFinished`.
+
+| Variable | What it is |
+| --- | --- |
+| `MERGEPATROL_KELOS_NAMESPACE` | Where the spawners create the Tasks. Required with `MERGEPATROL_EXECUTOR=kelos` |
+| `MERGEPATROL_KELOS_WEBHOOK_URL` | The root of Kelos's generic webhook server, without `/webhook`: `http://kelos-webhook-generic.<Kelos's namespace>:8443`, where the Kelos chart runs it with `webhookServer.sources.generic.enabled`. Required with `MERGEPATROL_EXECUTOR=kelos` |
+| `MERGEPATROL_KELOS_SOURCE_REBASE` | The webhook source of the rebase jobs' spawner. `mergeloop-rebase` by default |
+| `MERGEPATROL_KELOS_SOURCE_FIX` | The webhook source of the fix jobs' spawner. `mergeloop-fix` by default |
 
 ### Billing
 

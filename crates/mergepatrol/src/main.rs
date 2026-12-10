@@ -16,9 +16,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mergepatrol_analytics::Analytics;
 use mergepatrol_billing::Billing;
+use mergepatrol_executor::kelos::{self, KelosLaunch};
 use mergepatrol_executor::proxy::{ApiProxy, Upstreams};
 use mergepatrol_executor::remote::{Mailbox, RemoteExecutor};
-use mergepatrol_executor::sandbox::{Kube, START_PORT, SandboxLaunch};
+use mergepatrol_executor::sandbox::{KUBE_REQUEST_TIMEOUT, Kube, START_PORT, SandboxLaunch};
 use mergepatrol_executor::{DockerExecutor, Executor, LocalExecutor};
 use mergepatrol_github::App;
 use mergepatrol_github::setup::random_token;
@@ -165,6 +166,30 @@ async fn orchestrator() -> Result<()> {
                     warm_pool: warm_pool.clone(),
                     timeout: JOB_TIMEOUT,
                     start_port: START_PORT,
+                }),
+                timeout: JOB_TIMEOUT,
+            })
+        }
+        ExecutorConfig::Kelos {
+            namespace,
+            webhook_url,
+            rebase_source,
+            fix_source,
+        } => {
+            tracing::info!(%namespace, %webhook_url, %rebase_source, %fix_source, "jobs run as Kelos Tasks");
+            Arc::new(RemoteExecutor {
+                mailbox: mailbox.clone(),
+                base_url: config.job_proxy_url.clone(),
+                launch: Box::new(KelosLaunch {
+                    kube: Kube::in_cluster()?,
+                    namespace: namespace.clone(),
+                    webhook_url: webhook_url.clone(),
+                    rebase_source: rebase_source.clone(),
+                    fix_source: fix_source.clone(),
+                    webhook: reqwest::Client::builder()
+                        .timeout(KUBE_REQUEST_TIMEOUT)
+                        .build()?,
+                    start_timeout: kelos::START_TIMEOUT,
                 }),
                 timeout: JOB_TIMEOUT,
             })
