@@ -9,7 +9,7 @@ use pulldown_cmark::{CowStr, Event, Options, Parser, Tag, TagEnd};
 use crate::blog::{Analytics, escape, page};
 
 const README: &str = include_str!("../../../README.md");
-const REPO: &str = "https://github.com/agent-labs-dev/mergeloop";
+const REPO: &str = "https://github.com/ad-atomica/mergeloop";
 
 pub struct Doc {
     pub slug: &'static str,
@@ -301,11 +301,11 @@ mod tests {
         );
         assert_eq!(
             rewrite("#on-gcp", &all),
-            "https://github.com/agent-labs-dev/mergeloop#on-gcp"
+            "https://github.com/ad-atomica/mergeloop#on-gcp"
         );
         assert_eq!(
             rewrite("CONTRIBUTING.md", &all),
-            "https://github.com/agent-labs-dev/mergeloop/blob/main/CONTRIBUTING.md"
+            "https://github.com/ad-atomica/mergeloop/blob/main/CONTRIBUTING.md"
         );
         assert_eq!(rewrite("https://x.dev/a", &all), "https://x.dev/a");
     }

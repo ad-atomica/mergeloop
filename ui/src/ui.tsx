@@ -11,7 +11,7 @@ export const danger = `${outlined} text-bad`;
 export const field =
   "h-9 rounded-md border border-line-strong bg-surface px-3 text-sm shadow-xs outline-none placeholder:text-faint focus:border-fg focus:ring-2 focus:ring-fg/10";
 
-const repo = "agent-labs-dev/mergeloop";
+const repo = "ad-atomica/mergeloop";
 export const repoUrl = `https://github.com/${repo}`;
 export const feedbackUrl = `${repoUrl}/issues/new?template=feedback.yml`;
 
