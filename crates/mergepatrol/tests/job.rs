@@ -1694,7 +1694,28 @@ fn the_kelos_image_stops_on_sigterm() {
         .output()
         .unwrap();
     assert!(started.status.success(), "{started:?}");
-    let _held = silent.accept().unwrap();
+    // Bounded, so a job that never connects fails the test rather than hanging it.
+    silent.set_nonblocking(true).unwrap();
+    let mut held = None;
+    for _ in 0..150 {
+        match silent.accept() {
+            Ok(conn) => {
+                held = Some(conn);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    if held.is_none() {
+        Command::new("docker")
+            .args(["rm", "-f", name])
+            .output()
+            .unwrap();
+        panic!("the job never asked for its spec");
+    }
 
     let stopping = std::time::Instant::now();
     Command::new("docker")
