@@ -43,10 +43,9 @@ EXPOSE 8080
 # Root, to use the host's Docker socket: the orchestrator is trusted, the jobs are not.
 ENTRYPOINT ["mergepatrol"]
 
-FROM node:24-bookworm-slim AS job
-# The default job image: git, the Claude and Codex CLIs, and common toolchains for verify commands
-# and generators.
-# The CLIs come last, so a new CLI release reuses the toolchain layers.
+FROM node:24-bookworm-slim AS toolchains
+# What both job images share: git, and common toolchains for verify commands and generators. Each
+# adds the CLIs on top, so a new CLI release reuses these layers.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git ca-certificates build-essential pkg-config python3 python3-pip python3-venv \
     && rm -rf /var/lib/apt/lists/* \
@@ -58,6 +57,9 @@ COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
 COPY --from=oven/bun:1-debian /usr/local/bin/bun /usr/local/bin/bun
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/home/node/.cargo \
     PATH=/usr/local/cargo/bin:/usr/local/go/bin:/home/node/go/bin:$PATH
+
+FROM toolchains AS job
+# The default job image: the toolchains, and the Claude and Codex CLIs.
 # Deploys pass the versions npm calls latest, so a cached layer never holds an old CLI.
 ARG CLAUDE_CODE_VERSION=latest CODEX_VERSION=latest
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} @openai/codex@${CODEX_VERSION}
@@ -67,14 +69,18 @@ USER node
 WORKDIR /home/node
 ENTRYPOINT ["mergepatrol"]
 
-FROM job AS kelos-job
+FROM toolchains AS kelos-job
 # The job image as a Kelos Task: `/kelos_entrypoint.sh <job link>`, as UID 61100, which Kelos's
 # images use and its git-clone and plugin init containers run as. Codex is pinned to the version
-# Kelos 0.65.0's own Codex image runs.
-USER root
-ARG KELOS_CODEX_VERSION=0.171.0
-RUN npm install -g @openai/codex@${KELOS_CODEX_VERSION} \
+# Kelos 0.65.0's own Codex image runs. Kelos puts no tini in front of a custom image's
+# entrypoint, so the entrypoint starts the job under its own.
+RUN apt-get update && apt-get install -y --no-install-recommends tini \
+    && rm -rf /var/lib/apt/lists/*
+ARG CLAUDE_CODE_VERSION=latest KELOS_CODEX_VERSION=0.171.0
+RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} @openai/codex@${KELOS_CODEX_VERSION} \
+    && npm cache clean --force \
     && test "$(codex --version)" = "codex-cli ${KELOS_CODEX_VERSION}"
+COPY --from=build /usr/local/bin/mergepatrol /usr/local/bin/mergepatrol
 RUN useradd -u 61100 -m -s /bin/bash agent \
     && mkdir -p /home/agent/.codex /home/agent/.cargo /home/agent/go \
     && chown -R agent:agent /home/agent

@@ -13,6 +13,8 @@
 #     ~/.codex/skills/<plugin>:<skill>.
 #   - KELOS_MCP_SERVERS: `.mcp.json`-shaped JSON, appended to ~/.codex/config.toml.
 #   - UID 61100, which the image sets: Kelos sets no user on the agent container.
+# The PR's own code runs as the same user, so it can read all of the agent definition: it must
+# hold no secret.
 # A Task's model, effort, workspace setup command and credentials are not used: MergeLoop's job
 # spec picks the model, and the job reaches it through MergeLoop's proxy.
 
@@ -20,15 +22,15 @@ set -euo pipefail
 
 link="${1:-}"
 base="${MERGELOOP_JOB_URL:-}"
-base="${base%/}"
+while [ "${base%/}" != "$base" ]; do base="${base%/}"; done
 if [ -z "$base" ]; then
   echo "kelos_entrypoint: MERGELOOP_JOB_URL is not set" >&2
   exit 2
 fi
-# The whole link must be the base, `/jobs/`, and a token as the orchestrator makes them: 64 hex
-# digits. Nothing else, so no other host, path or query gets past.
+# The whole link must be the base, `/jobs/`, and one path segment for the token, so no other
+# host, port, path or query gets past.
 token="${link#"$base/jobs/"}"
-if [ "$link" != "$base/jobs/$token" ] || ! [[ "$token" =~ ^[0-9a-f]{64}$ ]]; then
+if [ "$link" != "$base/jobs/$token" ] || ! [[ "$token" =~ ^[A-Za-z0-9_-]+$ ]]; then
   echo "kelos_entrypoint: refused a link that is not a job link under MERGELOOP_JOB_URL" >&2
   exit 2
 fi
@@ -93,5 +95,8 @@ fi
 # Codex reads ~/.codex/config.toml, for the MCP servers, where elsewhere MergeLoop has it ignore
 # the user's config. MergeLoop's own model and provider settings are flags, which win over it.
 export MERGEPATROL_CODEX_USER_CONFIG=1
-# No tini in front of a custom image: exec, so the job gets the pod's signals.
-exec mergepatrol job --remote "$link"
+# Installed: the job has no use for them.
+unset KELOS_AGENTS_MD KELOS_MCP_SERVERS
+# Kelos puts no tini in front of a custom image. Under tini, the pod's SIGTERM stops the job and
+# its agent, which ignore it as PID 1, and exited processes are reaped.
+exec tini -g -- mergepatrol job --remote "$link"

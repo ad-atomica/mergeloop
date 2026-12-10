@@ -1634,26 +1634,30 @@ async fn the_kelos_image_refuses_a_link_from_elsewhere() {
         ),
         (Some(base.as_str()), format!("{base}/jobs/{token}?x=1")),
         (Some(base.as_str()), format!("{base}/jobs/{token}\n")),
-        (
-            Some(base.as_str()),
-            format!("{base}/jobs/{}", token.to_uppercase()),
-        ),
-        (Some(base.as_str()), format!("{base}/jobs/{}", &token[1..])),
+        (Some(base.as_str()), format!("{base}/jobs/{token}/")),
+        (Some(base.as_str()), format!("{base}/jobs/{token}#x")),
+        (Some(base.as_str()), format!("{base}/jobs/%2e%2e")),
+        (Some(base.as_str()), format!("{base}/jobs/..")),
+        (Some(base.as_str()), format!("{base}/jobs/")),
         (Some(base.as_str()), format!("{base}/other/{token}")),
         (Some(base.as_str()), String::new()),
         (Some(""), format!("{base}/jobs/{token}")),
         (None, format!("{base}/jobs/{token}")),
     ] {
-        let out = run(job_url, &link).await.unwrap();
+        // A link let through would hang on `ours`, which never answers.
+        let out = tokio::time::timeout(Duration::from_secs(30), run(job_url, &link))
+            .await
+            .unwrap_or_else(|_| panic!("{link:?} was not refused"))
+            .unwrap();
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(2), "{link:?}: {stderr}");
         assert!(stderr.contains("kelos_entrypoint:"), "{link:?}: {stderr}");
         assert!(!called(&ours) && !called(&theirs), "{link:?} made a call");
     }
 
-    // The control: a job link under MERGELOOP_JOB_URL, with a trailing slash on it, is fetched.
+    // The control: a job link under MERGELOOP_JOB_URL, with trailing slashes on it, is fetched.
     let job = tokio::spawn(run(
-        Some(&format!("{base}/")),
+        Some(&format!("{base}//")),
         &format!("{base}/jobs/{token}"),
     ));
     let mut fetched = false;
@@ -1667,6 +1671,48 @@ async fn the_kelos_image_refuses_a_link_from_elsewhere() {
     job.abort();
     assert!(fetched, "the job link was not fetched");
     assert!(!called(&theirs));
+}
+
+/// The Kelos image's job stops on the pod's SIGTERM, as it waits for its spec.
+/// Needs Docker and the Kelos image (see `KELOS_IMAGE`).
+/// `cargo test -p mergepatrol --test job -- --ignored kelos`
+#[test]
+#[ignore]
+fn the_kelos_image_stops_on_sigterm() {
+    // Takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let base = format!(
+        "http://host.docker.internal:{}",
+        silent.local_addr().unwrap().port()
+    );
+    let name = "mergeloop-kelos-sigterm-test";
+    let _ = Command::new("docker").args(["rm", "-f", name]).output();
+    let started = Command::new("docker")
+        .args(["run", "-d", "--name", name, "-e"])
+        .arg(format!("MERGELOOP_JOB_URL={base}"))
+        .args([KELOS_IMAGE, &format!("{base}/jobs/token")])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    let _held = silent.accept().unwrap();
+
+    let stopping = std::time::Instant::now();
+    Command::new("docker")
+        .args(["stop", "-t", "20", name])
+        .output()
+        .unwrap();
+    let took = stopping.elapsed();
+    let code = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.ExitCode}}", name])
+        .output()
+        .unwrap();
+    Command::new("docker")
+        .args(["rm", "-f", name])
+        .output()
+        .unwrap();
+    // SIGTERM's own exit, well before Docker gives up and sends SIGKILL (137).
+    assert_eq!(String::from_utf8_lossy(&code.stdout).trim(), "143");
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// The Kelos image runs as UID 61100, with the Codex it pins, and the folders a job writes to are
