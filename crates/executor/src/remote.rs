@@ -1,6 +1,7 @@
-//! Jobs that run on another machine and reach the orchestrator over HTTP: in production, one
-//! GKE sandbox per job (`crate::sandbox`). A job's only way in is its link, which holds a
-//! single-use token: it fetches its spec once, uploads its output, and says it is done.
+//! Jobs that run on another machine and reach the orchestrator over HTTP: one GKE sandbox per
+//! job (`crate::sandbox`), or one Kelos Task (`crate::kelos`). A job's only way in is its link,
+//! which holds a single-use token: it fetches its spec once, uploads its output, and says it is
+//! done.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -217,8 +218,10 @@ pub trait Launch: Send + Sync {
     async fn launch(&self, job_id: &str, task: SpendTask, link: &str) -> Result<Box<dyn Launched>>;
 }
 
-/// Dropping it stops the job, if it still runs, and frees its machine: after the job, after an
-/// error, and when the job is cut off because its queue stopped.
+/// Dropping it stops the job, if it still runs, and frees its machine, where the launcher may:
+/// after the job, after an error, and when the job is cut off because its queue stopped. Where it
+/// may not, as for a Kelos Task, the job runs on, but its link has closed and its model token has
+/// been revoked by then.
 #[async_trait]
 pub trait Launched: Send + Sync {
     /// Returns when the job's machine is done with it: `Err` with why, if it failed.

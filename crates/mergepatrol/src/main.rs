@@ -16,7 +16,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use mergepatrol_analytics::Analytics;
 use mergepatrol_billing::Billing;
-use mergepatrol_executor::kelos::{self, KelosLaunch};
+use mergepatrol_executor::kelos::KelosLaunch;
 use mergepatrol_executor::proxy::{ApiProxy, Upstreams};
 use mergepatrol_executor::remote::{Mailbox, RemoteExecutor};
 use mergepatrol_executor::sandbox::{KUBE_REQUEST_TIMEOUT, Kube, START_PORT, SandboxLaunch};
@@ -189,7 +189,6 @@ async fn orchestrator() -> Result<()> {
                     webhook: reqwest::Client::builder()
                         .timeout(KUBE_REQUEST_TIMEOUT)
                         .build()?,
-                    start_timeout: kelos::START_TIMEOUT,
                 }),
                 timeout: JOB_TIMEOUT,
             })

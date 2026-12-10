@@ -3,8 +3,6 @@
 //! and the spawner creates the Task `mergeloop-<id>`, whose prompt is the link. The orchestrator
 //! only reads the Task: its service account needs `get` on `tasks.kelos.dev`, nothing more.
 
-use std::time::Duration;
-
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use mergepatrol_core::SpendTask;
@@ -18,12 +16,8 @@ const TASKS: &str = "apis/kelos.dev/v1alpha2";
 pub const TASK_PREFIX: &str = "mergeloop-";
 /// Kelos cuts a Task's name to this many characters.
 const MAX_TASK_NAME: usize = 63;
-const NONCE_LEN: usize = 8;
-/// The webhook creates the Task before it answers, so it is there at once, or never: Kelos also
-/// answers 200 when no spawner takes the source, or the spawner is suspended or at its
-/// `maxConcurrency`.
-pub const START_TIMEOUT: Duration = Duration::from_secs(60);
-const START_POLL: Duration = Duration::from_secs(1);
+/// 48 random bits: a job's id may be cut to its end, so the nonce alone tells launches apart.
+const NONCE_LEN: usize = 12;
 
 /// Launches a rebase through the source `rebase_source`, and a fix through `fix_source`, of
 /// Kelos's generic webhook at `webhook_url`. Each spawner owns its agent, so review has none.
@@ -39,8 +33,6 @@ pub struct KelosLaunch {
     /// For the webhook: not `kube.http`, as the webhook is no Kubernetes API, and must never
     /// get the service account's token.
     pub webhook: reqwest::Client,
-    /// `START_TIMEOUT`, but for tests.
-    pub start_timeout: Duration,
 }
 
 #[async_trait]
@@ -74,32 +66,36 @@ impl Launch for KelosLaunch {
             namespace: self.namespace.clone(),
             name: format!("{TASK_PREFIX}{id}"),
         };
-        tokio::time::timeout(self.start_timeout, job.appeared())
-            .await
-            .with_context(|| {
-                format!(
-                    "Kelos made no Task {} in {:?}: check that a TaskSpawner in {} takes source {source}, is not suspended, and is under its maxConcurrency",
-                    job.name, self.start_timeout, self.namespace
-                )
-            })??;
+        // Kelos creates the Task before it answers, or not at all: it also answers 200 when no
+        // spawner takes the source, or when the spawner is suspended, at its `maxConcurrency`, or
+        // filters the post out.
+        if self.kube.find(&job.path()).await?.is_none() {
+            bail!(
+                "Kelos made no Task {} in {}: check that a TaskSpawner there takes source {source}, is not suspended, and is under its maxConcurrency, and that {} is the spawners' namespace",
+                job.name,
+                self.namespace,
+                self.namespace
+            );
+        }
         tracing::info!(job = job_id, task = %job.name, "job started as a Kelos Task");
         Ok(Box::new(job))
     }
 }
 
-/// The id for the Task `mergeloop-<id>`: the job's id, cut to fit, then `nonce`. Kelos lowercases
-/// a Task's name, turns what is not a letter, digit, `-` or `.` into `-`, and cuts it to 63
-/// characters. The name is already all of that, so Kelos keeps it as it is, nonce and all.
+/// The id for the Task `mergeloop-<id>`: the end of the job's id, which holds its PR and head,
+/// then `nonce`. Kelos lowercases a Task's name, turns what is not a letter, digit, `-` or `.`
+/// into `-`, and cuts it to 63 characters. The name is already all of that, so Kelos keeps it as
+/// it is, nonce and all.
 fn task_id(job_id: &str, nonce: &str) -> String {
     let room = MAX_TASK_NAME - TASK_PREFIX.len() - 1 - nonce.len();
-    let job: String = job_id
+    let job: Vec<char> = job_id
         .chars()
         .map(|c| match c.to_ascii_lowercase() {
             c @ ('a'..='z' | '0'..='9') => c,
             _ => '-',
         })
-        .take(room)
         .collect();
+    let job: String = job[job.len().saturating_sub(room)..].iter().collect();
     match job.trim_matches('-') {
         "" => nonce.to_owned(),
         job => format!("{job}-{nonce}"),
@@ -107,7 +103,7 @@ fn task_id(job_id: &str, nonce: &str) -> String {
 }
 
 /// The job's Task. Dropping it stops nothing: the orchestrator may not delete Tasks. A Task cut
-/// off runs on until its spawner's deadline, but its link and model token stop working.
+/// off runs on until its pod's `activeDeadlineSeconds`, but its link and model token stop working.
 struct KelosTask {
     kube: Kube,
     namespace: String,
@@ -119,17 +115,15 @@ impl KelosTask {
         format!("{TASKS}/namespaces/{}/tasks/{}", self.namespace, self.name)
     }
 
-    async fn appeared(&self) -> Result<()> {
-        while self.kube.find(&self.path()).await?.is_none() {
-            tokio::time::sleep(START_POLL).await;
-        }
-        Ok(())
-    }
-
     /// `None` while the Task runs; then whether it succeeded.
     async fn poll(&self) -> Result<Option<Result<()>>> {
+        // It was there at launch, so it was deleted, and with it its pod and why it ended: a
+        // `ttlSecondsAfterFinished` under the poll, or a hand.
         let Some(task) = self.kube.find(&self.path()).await? else {
-            bail!("the Kelos Task {} is gone", self.name);
+            return Ok(Some(Err(anyhow::anyhow!(
+                "the Kelos Task {} was deleted before MergeLoop saw it end",
+                self.name
+            ))));
         };
         match task["status"]["phase"].as_str() {
             Some("Succeeded") => Ok(Some(Ok(()))),
@@ -246,7 +240,6 @@ mod tests {
             rebase_source: "mergeloop-rebase".into(),
             fix_source: "mergeloop-fix".into(),
             webhook: reqwest::Client::new(),
-            start_timeout: Duration::from_millis(300),
         }
     }
 
@@ -319,19 +312,18 @@ mod tests {
     async fn a_task_that_never_appears_fails_the_launch() {
         let api = Arc::new(Api::default());
         *api.creates.lock().unwrap() = false;
-        let start = std::time::Instant::now();
         let err = launcher(&api)
             .await
             .launch("o-r-1-abc", SpendTask::Fix, "http://orch/jobs/t")
             .await
             .err()
             .unwrap();
-        assert!(start.elapsed() < Duration::from_secs(5));
         let err = format!("{err:#}");
         assert!(
             err.contains("Kelos made no Task mergeloop-o-r-1-abc-"),
             "{err}"
         );
+        assert!(err.contains("in jobs"), "{err}");
         assert!(err.contains("takes source mergeloop-fix"), "{err}");
     }
 
@@ -386,7 +378,11 @@ mod tests {
             "{err}"
         );
         api.tasks.lock().unwrap().clear();
-        assert!(job.poll().await.is_err(), "a Task that is gone");
+        let err = job.poll().await.unwrap().unwrap().unwrap_err().to_string();
+        assert!(
+            err.contains("was deleted before MergeLoop saw it end"),
+            "{err}"
+        );
     }
 
     /// Kelos's `sanitizeName` (internal/taskbuilder/builder.go, v0.65.0), which every Task name
@@ -412,15 +408,20 @@ mod tests {
     fn kelos_keeps_the_task_name_as_it_is_nonce_and_all() {
         let long = "Some_Org.io-a.Very.Long_Repository_Name-With.Dots-12345-fix-0123abcd-merge";
         for job_id in [long, "o-r-1-abcdef12", "-_-", "ÄÖ-é"] {
-            let id = task_id(job_id, "9f8e7d6c");
+            let id = task_id(job_id, "9f8e7d6c5b4a");
             let name = format!("{TASK_PREFIX}{id}");
             assert_eq!(kelos_sanitize(&name), name, "{job_id}");
             assert!(name.len() <= MAX_TASK_NAME, "{name}");
-            assert!(id.ends_with("9f8e7d6c"), "{id}");
+            assert!(id.ends_with("9f8e7d6c5b4a"), "{id}");
             assert!(!id.starts_with('-'), "{id}");
         }
         assert_eq!(task_id("O_r-1", "ab"), "o-r-1-ab");
         assert_eq!(task_id("-_-", "ab"), "ab");
-        assert!(task_id(long, "ab").starts_with("some-org-io-a-very-long"));
+        // The cut keeps the PR and the head.
+        assert!(
+            task_id(long, "9f8e7d6c5b4a").ends_with("-12345-fix-0123abcd-merge-9f8e7d6c5b4a"),
+            "{}",
+            task_id(long, "9f8e7d6c5b4a")
+        );
     }
 }

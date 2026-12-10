@@ -268,6 +268,7 @@ fn kelos(var: impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig> {
     let namespace = var(NAMESPACE).with_context(|| {
         format!("{NAMESPACE} is not set: the namespace of the TaskSpawners and their Tasks")
     })?;
+    // A namespace, and a source as Kelos accepts one: a DNS label.
     let is_name = |s: &str| {
         !s.is_empty()
             && s.len() <= 63
@@ -290,14 +291,10 @@ fn kelos(var: impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig> {
     {
         bail!("{WEBHOOK}: give the root, without /webhook: MergeLoop adds /webhook/<source>");
     }
-    // A source is one segment of the webhook's path.
     let source = |name: &str, default: &str| {
         let source = var(name).unwrap_or_else(|| default.to_owned());
-        let segment = source
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-        if !segment || source.chars().all(|c| c == '.') {
-            bail!("{name}: give a source name of letters, digits, -, _ and . only");
+        if !is_name(&source) {
+            bail!("{name}: give a TaskSpawner's source: lowercase letters, digits and -");
         }
         Ok(source)
     };
@@ -392,14 +389,14 @@ mod tests {
             NS,
             (URL, "http://kelos:8443"),
             ("MERGEPATROL_KELOS_SOURCE_REBASE", "atomica-rebase"),
-            ("MERGEPATROL_KELOS_SOURCE_FIX", "atomica_fix.v2"),
+            ("MERGEPATROL_KELOS_SOURCE_FIX", "atomica-fix-2"),
         ])
         else {
             panic!("not kelos");
         };
         assert_eq!(
             (rebase_source.as_str(), fix_source.as_str()),
-            ("atomica-rebase", "atomica_fix.v2")
+            ("atomica-rebase", "atomica-fix-2")
         );
 
         let err = |vars: &[(&str, &str)]| format!("{:#}", kelos_from(vars).err().unwrap());
@@ -425,7 +422,15 @@ mod tests {
             let e = err(&[NS, (URL, bad)]);
             assert!(!e.contains("hunter2"), "{e}");
         }
-        for bad in ["a/b", "..", "a b", "%2F"] {
+        for bad in [
+            "a/b",
+            "..",
+            "a b",
+            "%2F",
+            "Atomica-Fix",
+            "atomica_fix.v2",
+            "-a",
+        ] {
             let e = err(&[
                 NS,
                 (URL, "http://kelos:8443"),
