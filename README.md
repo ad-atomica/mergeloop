@@ -639,6 +639,22 @@ The job image has git, the Claude and Codex CLIs, Rust, Go, Python with uv, and 
 
 No release has been published yet, so for now build both images from source with `docker compose up --build`. Once releases start, each one publishes both images, tagged with its version and `latest`: `ghcr.io/agent-labs-dev/mergeloop`, the orchestrator, and `ghcr.io/agent-labs-dev/mergeloop-job`. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/agent-labs-dev/mergeloop-job:<version>`.
 
+### As a Kelos Task
+
+The Kelos job image (`docker build --target kelos-job`) runs a job as a [Kelos](https://github.com/kelos-dev/kelos) Task, with the agent definition the Task gives it. A release publishes it as `ghcr.io/<owner>/<repo>-kelos-job`. It is the job image with Codex pinned to the version Kelos 0.65's own Codex image runs, and it runs as UID 61100, the user Kelos's images run as. Kelos sets no user on the agent container, so the image does.
+
+Kelos runs `/kelos_entrypoint.sh <prompt>`, from `deploy/kelos/kelos_entrypoint.sh`. The contract:
+
+| Input | What it is |
+| --- | --- |
+| The prompt | The job's link, `<MERGELOOP_JOB_URL>/jobs/<token>`. Name the Task `mergeloop-<job id>` |
+| `MERGELOOP_JOB_URL` | The orchestrator's URL as the pod reaches it: what the links start with. The entrypoint refuses any other link, and a missing `MERGELOOP_JOB_URL`, before it makes a network call. Kelos's generic webhook checks no signature, so whoever can reach it can start a Task with any prompt |
+| `KELOS_AGENTS_MD` | Written to `~/.codex/AGENTS.md`, which Codex reads as global instructions |
+| `KELOS_PLUGIN_DIR` | Each `<plugin>/skills/<skill>` is copied to `~/.codex/skills/<plugin>:<skill>`, as Kelos's Codex image does |
+| `KELOS_MCP_SERVERS` | The MCP servers, added to `~/.codex/config.toml` |
+
+The entrypoint then sets `MERGEPATROL_CODEX_USER_CONFIG=1` and runs `mergepatrol job --remote <link>`. With it set, Codex reads `~/.codex/config.toml`, for the MCP servers; without it, as in the other job images and locally, Codex ignores the config file. MergeLoop's model, effort and provider are flags, which win over the file either way. Codex still reads no `AGENTS.md` from the repo. The Task's model, effort, credentials and workspace go unused: the job spec picks the model, which the job reaches through MergeLoop's proxy, so give the Task `credentials: none` and no workspace.
+
 ## On GCP
 
 `deploy/gcp/bootstrap.sh` sets up one environment in a GCP project with billing linked: the GKE Autopilot cluster `mergepatrol`, Cloud SQL Postgres, and a load balancer for the public URL. It deploys with `deploy/gcp/cloudbuild.yaml`, which runs `deploy/gcp/deploy.sh`. The manifests are under `deploy/gcp/k8s`.

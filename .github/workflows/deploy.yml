@@ -1,5 +1,6 @@
 # Deploys main to GCP: builds both images and rolls out the job and the orchestrator.
-# deploy/gcp/bootstrap.sh sets up the identity this signs in as.
+# deploy/gcp/bootstrap.sh sets up the identity this signs in as. Only upstream's repo deploys:
+# this is its hosted service, which a fork must not try to deploy.
 name: deploy
 
 on:
@@ -18,6 +19,7 @@ permissions:
 
 jobs:
   deploy:
+    if: github.repository == 'agent-labs-dev/mergeloop'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

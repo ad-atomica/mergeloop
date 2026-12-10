@@ -1,7 +1,8 @@
-# Publishes both images to GitHub's container registry for each release tag, so a self-hoster
+# Publishes the images to GitHub's container registry for each release tag, so a self-hoster
 # can pull them instead of building from source. deploy.yml builds its own for GCP.
 name: release
 
+# `v*` takes the fork's tags too, `vX.Y.Z-atomica.N`: each image is tagged `X.Y.Z-atomica.N`.
 on:
   push:
     tags: ["v*"]
@@ -19,13 +20,13 @@ jobs:
       - run: echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # The job image keeps the name MERGEPATROL_JOB_IMAGE defaults to, under the registry.
-      # The source label links each package to this repo.
+      # The job image keeps the name MERGEPATROL_JOB_IMAGE defaults to, under the registry, and
+      # the Kelos job image is `-kelos-job`. The source label links each package to this repo.
       - run: |
           version="${GITHUB_REF_NAME#v}"
-          for target in orchestrator job; do
+          for target in orchestrator job kelos-job; do
             image="ghcr.io/$GITHUB_REPOSITORY"
-            if [ "$target" = job ]; then image="$image-job"; fi
+            if [ "$target" != orchestrator ]; then image="$image-$target"; fi
             docker build --target "$target" \
               --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
               --label "org.opencontainers.image.version=$version" \

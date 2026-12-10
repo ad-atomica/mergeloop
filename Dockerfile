@@ -1,6 +1,7 @@
-# Two images from one file:
+# Three images from one file:
 #   --target orchestrator  the queue, the dashboard, and the GitHub App key. Starts jobs with Docker.
 #   --target job           runs one rebase job: untrusted repo code and an agent. No GitHub write access.
+#   --target kelos-job     the job image as a Kelos Task, started with the job's link.
 
 FROM node:24-bookworm-slim AS ui
 WORKDIR /src/ui
@@ -65,3 +66,21 @@ RUN mkdir /out && chown node /out
 USER node
 WORKDIR /home/node
 ENTRYPOINT ["mergepatrol"]
+
+FROM job AS kelos-job
+# The job image as a Kelos Task: `/kelos_entrypoint.sh <job link>`, as UID 61100, which Kelos's
+# images use and its git-clone and plugin init containers run as. Codex is pinned to the version
+# Kelos 0.65.0's own Codex image runs.
+USER root
+ARG KELOS_CODEX_VERSION=0.171.0
+RUN npm install -g @openai/codex@${KELOS_CODEX_VERSION} \
+    && test "$(codex --version)" = "codex-cli ${KELOS_CODEX_VERSION}"
+RUN useradd -u 61100 -m -s /bin/bash agent \
+    && mkdir -p /home/agent/.codex /home/agent/.cargo /home/agent/go \
+    && chown -R agent:agent /home/agent
+COPY --chmod=755 deploy/kelos/kelos_entrypoint.sh /kelos_entrypoint.sh
+ENV CARGO_HOME=/home/agent/.cargo GOPATH=/home/agent/go \
+    PATH=/usr/local/cargo/bin:/usr/local/go/bin:/home/agent/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+USER 61100
+WORKDIR /home/agent
+ENTRYPOINT ["/kelos_entrypoint.sh"]
