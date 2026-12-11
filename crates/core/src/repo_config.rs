@@ -678,7 +678,13 @@ mod tests {
         let written = s.to_yaml(&d);
         let marked = format!("\u{feff}{written}");
         assert!(s.written_in(&marked, &d));
-        assert!(!s.loses_comments_of(&marked, &d));
+
+        // Nor read a first line with a `#` in a value as a comment the rewrite would lose.
+        let s = RepoSettings::from_file(Some("label: merge#q\n"), &d).unwrap();
+        let written = s.to_yaml(&d);
+        let line = written.lines().find(|l| l.starts_with("label:")).unwrap();
+        assert!(line.contains('#'), "{line}");
+        assert!(!s.loses_comments_of(&format!("\u{feff}{line}\n"), &d));
     }
 
     #[test]
