@@ -1,7 +1,6 @@
 ---
 title: Changing a repo's setup follows your access on GitHub
 kind: fixed
-pr: 425
 ---
 
 Turning a repo's queue on or off needs admin access to the repo. Changing its settings, updating
