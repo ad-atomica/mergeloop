@@ -472,6 +472,22 @@ mod tests {
         assert!(back.contains("another%20browser"), "{back}");
     }
 
+    #[sqlx::test(migrations = false)]
+    async fn a_callback_says_nothing_of_an_error_before_its_state_is_checked(pool: PgPool) {
+        // Any page can send a browser here: its words must not reach MergeLoop's own page.
+        let (router, _) = with_app(pool, Some(app(None)), Arc::default()).await;
+        let res = send(
+            &router,
+            Request::get("/auth/callback?error=Call%20us%20at%20555")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (back, _) = redirect(&res);
+        assert!(back.starts_with("/?error="), "{back}");
+        assert!(!back.contains("555"), "{back}");
+    }
+
     /// A store and vault on the router's database, as the router sees them.
     async fn store_and_vault(pool: PgPool) -> (Arc<dyn Store>, Vault) {
         let store: Arc<dyn Store> = Arc::new(PgStore::migrate(pool).await.unwrap());

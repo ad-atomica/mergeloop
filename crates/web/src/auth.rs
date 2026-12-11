@@ -1023,19 +1023,24 @@ pub(crate) async fn login_callback(
         .filter(|client| crate::oauth::redirect_allowed(&client.redirect_uri));
     let mut destination = "/".to_owned();
     let result = async {
-        if let Some(err) = q.error {
-            anyhow::bail!("GitHub sign-in failed: {err}");
-        }
-        let (Some(code), Some(token)) = (q.code, q.state) else {
-            anyhow::bail!("GitHub sign-in failed");
-        };
+        // The state first: any page can send a browser here, and only a sign-in this browser
+        // started may say why GitHub ended it.
         let started = read_cookie(&headers, OAUTH_COOKIE);
         let Some((started, verifier)) = started.as_deref().and_then(|v| v.split_once('.')) else {
             anyhow::bail!("this sign-in link expired, or started in another browser: try again");
         };
+        let Some(token) = q.state else {
+            anyhow::bail!("GitHub sign-in failed");
+        };
         if !constant_time_eq(started.as_bytes(), token.as_bytes()) {
             anyhow::bail!("this sign-in started in another browser: try again");
         }
+        if let Some(err) = q.error {
+            anyhow::bail!("GitHub sign-in failed: {err}");
+        }
+        let Some(code) = q.code else {
+            anyhow::bail!("GitHub sign-in failed");
+        };
         let creds = state
             .app_credentials()
             .await?
