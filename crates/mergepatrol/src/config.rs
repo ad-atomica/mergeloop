@@ -108,7 +108,7 @@ impl Config {
         repo_defaults.check().map_err(|e| {
             anyhow::anyhow!("MERGEPATROL_LABEL, _BATCH_SIZE, _PROVIDER, _MODEL or _EFFORT: {e}")
         })?;
-        let public_url = opt("MERGEPATROL_PUBLIC_URL", "http://localhost:8080");
+        let public_url = public_url(opt("MERGEPATROL_PUBLIC_URL", "http://localhost:8080"));
         Ok(Self {
             secret_key,
             database_url: req("MERGEPATROL_DATABASE_URL")?,
@@ -242,6 +242,15 @@ fn job_proxy_url(url: Option<String>, own_listener: bool, public_url: &str) -> R
 }
 
 /// A GitHub organization's name. It goes in the paths of GitHub's API.
+/// The public URL with its scheme in lower case, as what reads it compares text: `HTTPS://`
+/// would otherwise send cookies without `Secure`, and turn webhooks off.
+fn public_url(value: String) -> String {
+    match value.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => value,
+    }
+}
+
 fn allowed_org(value: Option<String>) -> Result<Option<String>> {
     let Some(org) = value else {
         return Ok(None);
@@ -277,6 +286,13 @@ mod tests {
         assert_eq!(url(None, false).as_deref(), Some("https://m.dev"));
         assert_eq!(url(None, true), None);
         assert_eq!(url(Some("http://j:1"), true).as_deref(), Some("http://j:1"));
+    }
+
+    #[test]
+    fn the_public_urls_scheme_is_kept_in_lower_case() {
+        assert_eq!(public_url("HTTPS://M.dev/x".into()), "https://M.dev/x");
+        assert_eq!(public_url("https://m.dev".into()), "https://m.dev");
+        assert_eq!(public_url("localhost:8080".into()), "localhost:8080");
     }
 
     #[test]
