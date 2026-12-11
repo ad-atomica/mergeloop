@@ -217,17 +217,17 @@ async fn orchestrator() -> Result<()> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let queues = tokio::spawn(queue::lead(ctx.clone(), pg, stopped));
 
+    let mut app = mergepatrol_web::router(store, builds, vault, web);
+    let jobs = proxy.router().merge(mailbox.router());
     if let Some(proxy_bind) = ctx.config.job_proxy_bind {
         let listener = tokio::net::TcpListener::bind(proxy_bind).await?;
         tracing::info!(bind = %proxy_bind, "model API proxy and links for jobs");
-        let jobs = proxy.clone().router().merge(mailbox.clone().router());
         tokio::spawn(axum::serve(listener, jobs).into_future());
+    } else {
+        app = app.merge(jobs);
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "dashboard");
-    let app = mergepatrol_web::router(store, builds, vault, web)
-        .merge(mailbox.router())
-        .merge(proxy.router());
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             stopping().await;

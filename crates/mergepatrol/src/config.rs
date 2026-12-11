@@ -30,10 +30,11 @@ pub struct Config {
     pub prep: bool,
     pub executor: ExecutorConfig,
     /// Where jobs reach the orchestrator: its model API proxy, and a remote job's link.
-    /// `public_url` by default.
+    /// `public_url` by default, without `job_proxy_bind`.
     pub job_proxy_url: String,
-    /// A second listener that serves only what jobs use, for jobs that cannot reach `bind`: the
-    /// Docker sandbox network reaches the host on one port only.
+    /// A second listener that serves only what jobs use, which `bind` then does not: for jobs that
+    /// cannot reach `bind`, as the Docker sandbox network reaches the host on one port only, and
+    /// to keep it off a public dashboard.
     pub job_proxy_bind: Option<SocketAddr>,
     /// Another Responses API in place of OpenAI's, such as a LiteLLM proxy: the root, without
     /// `/v1`. The proxy sends the agents' OpenAI API requests there, with the workspace's OpenAI
@@ -115,7 +116,11 @@ impl Config {
             secret_key,
             database_url: req("MERGEPATROL_DATABASE_URL")?,
             hosted_app: hosted_app()?,
-            job_proxy_url: opt("MERGEPATROL_JOB_PROXY_URL", &public_url),
+            job_proxy_url: job_proxy_url(
+                var("MERGEPATROL_JOB_PROXY_URL"),
+                var("MERGEPATROL_JOB_PROXY_BIND").is_some(),
+                &public_url,
+            )?,
             job_proxy_bind: var("MERGEPATROL_JOB_PROXY_BIND")
                 .map(|b| b.parse())
                 .transpose()
@@ -247,6 +252,18 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
+/// Where jobs reach the orchestrator. The dashboard's address is wrong with a listener of their
+/// own, which only `MERGEPATROL_JOB_PROXY_URL` can give.
+fn job_proxy_url(url: Option<String>, own_listener: bool, public_url: &str) -> Result<String> {
+    match url {
+        Some(url) => Ok(url),
+        None if own_listener => {
+            bail!("MERGEPATROL_JOB_PROXY_BIND needs MERGEPATROL_JOB_PROXY_URL")
+        }
+        None => Ok(public_url.to_owned()),
+    }
+}
+
 /// A GitHub organization's name. It goes in the paths of GitHub's API.
 fn allowed_org(value: Option<String>) -> Result<Option<String>> {
     let Some(org) = value else {
@@ -277,11 +294,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn jobs_use_the_dashboards_address_unless_they_have_a_listener() {
+        let url =
+            |u: Option<&str>, own| job_proxy_url(u.map(Into::into), own, "https://m.dev").ok();
+        assert_eq!(url(None, false).as_deref(), Some("https://m.dev"));
+        assert_eq!(url(None, true), None);
+        assert_eq!(url(Some("http://j:1"), true).as_deref(), Some("http://j:1"));
+    }
+
+    #[test]
     fn the_allowed_org_is_one_name() {
         let parse = |v: &str| allowed_org(Some(v.into()));
         assert_eq!(allowed_org(None).unwrap(), None);
         assert_eq!(parse(" ad-acme ").unwrap().as_deref(), Some("ad-acme"));
-        // A value that names no organization stops the start, rather than let everyone in.
+        // A value that names no organization stops the start. An empty one never gets here: `var`
+        // takes it as unset, so it lets everyone in.
         for bad in [" ", "acme,other", "acme/..", "https://github.com/acme"] {
             assert!(parse(bad).is_err(), "{bad}");
         }
