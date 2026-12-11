@@ -402,7 +402,7 @@ impl Lane {
 
     /// The next PRs to start, at most `max`, in the order to merge them: waiting priority PRs,
     /// then waiting PRs, each by place. While bisecting, only suspects, at most the bisect's
-    /// limit. Empty while a job is active.
+    /// limit and never more than `max`. Empty while a job is active.
     pub fn next(&self, max: usize) -> Vec<PrNumber> {
         if !self.active().is_empty() {
             return Vec::new();
@@ -422,7 +422,7 @@ impl Lane {
                 .iter()
                 .copied()
                 .filter(|n| b.suspects.contains(n))
-                .take(b.limit)
+                .take(b.limit.min(max))
                 .collect();
             // Suspects that are all on hold must not stall the PRs behind them.
             if !suspects.is_empty() {
@@ -433,9 +433,9 @@ impl Lane {
     }
 
     /// A batch failed its checks: one of its PRs, or a mix of them, broke it. Test half of
-    /// them next; a single PR runs alone, where a failure is its own.
+    /// them next; a single PR runs alone, where a failure is its own. No members, no search.
     pub fn batch_failed(&mut self, members: &[PrNumber]) {
-        self.bisect = Some(Bisect {
+        self.bisect = (!members.is_empty()).then(|| Bisect {
             suspects: members.to_vec(),
             limit: (members.len() / 2).max(1),
         });
@@ -728,6 +728,22 @@ mod tests {
         lane.eject(4);
         assert_eq!(lane.bisect, None);
         assert_eq!(lane.next(8), [5, 6]);
+    }
+
+    #[test]
+    fn a_bisect_never_starts_more_than_the_batch_size() {
+        let mut lane = lane(&[1, 2, 3, 4, 5, 6]);
+        lane.batch_failed(&[1, 2, 3, 4, 5, 6]);
+        // The batch size was lowered to 2 while the search ran: its limit of 3 is passed over.
+        assert_eq!(lane.next(2), [1, 2]);
+    }
+
+    #[test]
+    fn a_failed_batch_of_no_prs_starts_no_search() {
+        let mut lane = lane(&[1, 2]);
+        lane.batch_failed(&[]);
+        assert_eq!(lane.bisect, None);
+        assert_eq!(lane.next(8), [1, 2]);
     }
 
     #[test]
