@@ -353,8 +353,7 @@ pub const ISSUE_URL_CHARS: usize = 1_500;
 
 impl Finding {
     /// Whether it is about `title`: as a later review raises the same finding again, however it
-    /// is cased or spaced. Case folds as `thread_title` folds it, so two titles a thread cannot
-    /// tell apart are one finding.
+    /// is cased or spaced. Case is lowered as `thread_title` lowers it, beyond ASCII.
     pub fn titled(&self, title: &str) -> bool {
         self.title.trim().to_lowercase() == title.trim().to_lowercase()
     }

@@ -629,12 +629,12 @@ async fn installation_of(
 ) -> Result<Option<u64>, ApiError> {
     let key = repo_key(repo);
     if let Some(id) = state.seen.installations.get(&key) {
-        return Ok(id);
+        return Ok(Some(id));
     }
     let app = state.github.app(creds)?;
     let id = app.installation_for(repo).await?.map(|gh| gh.id);
     // Only an installation is kept: a repo the App was just installed on need not wait.
-    if id.is_some() {
+    if let Some(id) = id {
         state.seen.installations.put(key, id);
     }
     Ok(id)
@@ -662,9 +662,8 @@ pub(crate) struct Seen {
     reads: Recent<(String, RepoName), ()>,
     /// The repos of each installation that each signed-in user's token can read.
     repos: Recent<(String, u64), Readable>,
-    /// The App's installation on each repo. `installation_of` keeps only an installation; a test
-    /// seeds `None` to keep a repo off GitHub.
-    installations: Recent<RepoName, Option<u64>>,
+    /// The App's installation on each repo that has one.
+    installations: Recent<RepoName, u64>,
     /// Whether each token's user administers a repo.
     admins: Recent<(String, RepoName), bool>,
     /// The repos each token's user may push to.
@@ -682,7 +681,9 @@ impl Seen {
     pub(crate) fn assume(&self, token: &str, repo: &RepoName, installation: Option<u64>) {
         self.tokens.put(hash(token), ());
         self.reads.put((hash(token), repo_key(repo)), ());
-        self.installations.put(repo_key(repo), installation);
+        if let Some(id) = installation {
+            self.installations.put(repo_key(repo), id);
+        }
     }
 
     /// As if GitHub had said that `token`'s user reads `repos` of installation `id`, and no other.

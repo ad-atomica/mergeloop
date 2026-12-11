@@ -2039,7 +2039,9 @@ mod tests {
         };
         old_session(&*store, &vault, now() - 60, Some(live)).await;
         let config = web_config(Some(app(None)), Arc::default());
-        let state = state(store.clone(), pg, Arc::new(vault), config);
+        let mut state = state(store.clone(), pg, Arc::new(vault), config);
+        // `o/off` has no installation: the App asks, and GitHub says so.
+        state.github = fake::github(|_| (404, "{}".into())).await;
         state.seen.assume_repos("ghu_x", 1, &READABLE);
         for token in ["ghu_x", "ghp_y"] {
             let r = |name: &str| RepoName::parse(name).unwrap();
