@@ -433,6 +433,9 @@ impl RepoSettings {
         let Some(yaml) = file else {
             return Ok(defaults.clone());
         };
+        // An editor may start the file with a byte order mark. With one, `serde_yaml` reads a file
+        // of more than one line as two documents, and refuses it.
+        let yaml = yaml.strip_prefix('\u{feff}').unwrap_or(yaml);
         let config: Option<RepoConfig> =
             serde_yaml::from_str(yaml).map_err(|e| format!("{path}: {e}"))?;
         let config = config.unwrap_or_default();
@@ -654,6 +657,14 @@ mod tests {
         assert!(s.queues("release", "main"));
         assert!(!s.queues("feat/a", "main"));
         assert!(!defaults().queues("release", "main"));
+    }
+
+    #[test]
+    fn a_file_that_starts_with_a_byte_order_mark_reads_as_without_one() {
+        let file = "version: 1\nbranches: [release]\n";
+        let marked = format!("\u{feff}{file}");
+        let s = RepoSettings::from_file(Some(&marked), &defaults());
+        assert_eq!(s, RepoSettings::from_file(Some(file), &defaults()));
     }
 
     #[test]
