@@ -1137,21 +1137,7 @@ impl Installation {
     /// Deletes `branch`, if it is there. GitHub closes the PRs it heads. A [`DeleteRefused`] when
     /// GitHub will not.
     pub async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()> {
-        let res = self
-            .request(
-                Method::DELETE,
-                &format!("/repos/{repo}/git/refs/heads/{}", ref_path(branch)),
-                None,
-            )
-            .await?;
-        if !res.status.is_success() && !ref_gone(&res) {
-            let why = format!("{branch}: {} {}", res.status, res.body);
-            if res.status.is_client_error() {
-                return Err(DeleteRefused(why).into());
-            }
-            anyhow::bail!("delete branch {why}");
-        }
-        Ok(())
+        self.delete_ref(repo, &format!("refs/heads/{branch}")).await
     }
 
     /// Merges `head` into `branch` on GitHub, with a merge commit. `None` when they conflict,
