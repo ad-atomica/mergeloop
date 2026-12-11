@@ -1,7 +1,7 @@
 ---
 title: Choose how hard the review looks, from Quick to Deep
 kind: new
-pr: 279
+pr: https://github.com/agent-labs-dev/mergeloop/pull/279
 image: /changelog/review-depth/after.png
 ---
 

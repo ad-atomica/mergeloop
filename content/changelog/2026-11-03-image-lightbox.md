@@ -1,7 +1,7 @@
 ---
 title: See a PR's images without leaving MergeLoop
 kind: improved
-pr: 207
+pr: https://github.com/agent-labs-dev/mergeloop/pull/207
 image: /changelog/image-lightbox/after.png
 ---
 

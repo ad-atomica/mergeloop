@@ -2,7 +2,7 @@
 
 MergeLoop is a merge queue for GitHub. Add a label to a pull request, and MergeLoop rebases it onto its base branch if it has to, waits for the required checks, and merges it.
 
-Status: early. Expect rough edges, and [tell us](https://github.com/agent-labs-dev/mergeloop/issues/new/choose) what breaks.
+Status: early. Expect rough edges, and [tell us](https://github.com/ad-atomica/mergeloop/issues/new/choose) what breaks.
 
 This README is also the website's docs, at [mergeloop.ai/docs](https://mergeloop.ai/docs). `DOCS` in `crates/web/src/docs.rs` picks its `##` sections by heading, and a test fails when one is renamed.
 
@@ -10,7 +10,9 @@ MergeLoop was previously called Mergepatrol. A repo set up before the rename kee
 it is: MergeLoop still reads its config file at `.mergepatrol/mergepatrol.yml`, where the label
 the file leaves out stays `mergepatrol`, and updating the repo's skill moves it from
 `skills/mergepatrol` to `skills/mergeloop`. Self-hosting still reads the `MERGEPATROL_*`
-environment variables. The source repo is now `agent-labs-dev/mergeloop`; GitHub redirects the old name.
+environment variables.
+
+This repo, `ad-atomica/mergeloop`, began as a fork of `agent-labs-dev/mergeloop` and now goes its own way. Changelog entries from before the fork link to upstream's PRs.
 
 ## Try it
 
@@ -291,7 +293,7 @@ A repo that does not use the dashboard can install the same skill itself. Both p
 ```sh
 for dir in .agents .claude; do
   mkdir -p "$dir/skills/mergeloop"
-  curl -fsSL https://raw.githubusercontent.com/agent-labs-dev/mergeloop/main/crates/web/src/skill.md \
+  curl -fsSL https://raw.githubusercontent.com/ad-atomica/mergeloop/main/crates/web/src/skill.md \
     -o "$dir/skills/mergeloop/SKILL.md"
 done
 ```
@@ -330,18 +332,18 @@ claude mcp add --transport http mergeloop https://mergeloop.ai/mcp \
 An agent with a shell lands a PR with the `mergeloop` command, which calls the MCP server:
 
 ```sh
-mkdir -p ~/.local/bin && gh release download cli-latest -R agent-labs-dev/mergeloop \
+mkdir -p ~/.local/bin && gh release download cli-latest -R ad-atomica/mergeloop \
   -p "mergeloop-$(uname -s)-$(uname -m).tar.gz" -O - | tar -xz -C ~/.local/bin
 mergeloop            # the current branch's PR; or 123, owner/name#123, or its URL
 ```
 
 `~/.local/bin` must be on your `PATH` for the last line to find it. If it is not, add `export PATH="$HOME/.local/bin:$PATH"` to your shell's profile and open a new shell.
 
-Each push to `main` that changes it rebuilds it, for macOS and Linux on Apple silicon, Intel and Arm, into the `cli-latest` prerelease. Or build it: `cargo install --locked --git https://github.com/agent-labs-dev/mergeloop mergeloop-cli`.
+Each push to `main` that changes it rebuilds it, for macOS and Linux on Apple silicon, Intel and Arm, into the `cli-latest` prerelease. Or build it: `cargo install --locked --git https://github.com/ad-atomica/mergeloop mergeloop-cli`.
 
 `mergeloop` queues the PR, waits until it needs something of the agent, prints that need as JSON, and exits. `brief` says what to do, such as working the review's threads or fixing what got the PR ejected, and `then` is the command to run once done, which waits for the next need. The exit code says what kind it is: 0 work for the agent, 10 merged, 11 ejected, 12 waiting on a human, which includes a repo whose queue does not run (`needs: off`, with the brief naming why), 2 an error. An agent runs it in the background, so it hears of the next need as soon as there is one, and nothing runs between needs. `mergeloop call <tool> '<json>'` runs any other tool, as a brief names it.
 
-It talks to `https://mergeloop.ai`, or `MERGELOOP_URL`, and acts as the first of: `MERGELOOP_TOKEN`, a GitHub token; the session from `mergeloop login`; the GitHub token from `gh auth token`. The `next_need` tool is the same loop, for an agent over MCP alone.
+It talks to the MergeLoop server that `MERGELOOP_URL` names, and refuses to run without it, and acts as the first of: `MERGELOOP_TOKEN`, a GitHub token; the session from `mergeloop login`; the GitHub token from `gh auth token`. The `next_need` tool is the same loop, for an agent over MCP alone.
 
 `mergeloop login` signs you in to MergeLoop in the browser, through the same OAuth an MCP client uses. It prints a short code, such as `WXYZ-2345`; allow the sign-in only when the page shows the same code. It keeps the session in `~/.mergeloop/session/session.json`, which only you can read. With it, `mergeloop call` reaches the tools marked **Sign-in** below, and acts as you rather than as a GitHub token. A session belongs to the server it was made on: sign in again for another `MERGELOOP_URL`. A session the server no longer takes, after 30 days unused or once GitHub stops taking your token, is an error that says to run `mergeloop login` again. `mergeloop logout` ends the session on the server and forgets it.
 
@@ -641,7 +643,7 @@ In production the job containers use gVisor (`runsc`) on a network that cannot r
 
 The job image has git, the Claude and Codex CLIs, Rust, Go, Python with uv, and Node with pnpm and Bun, for the verify commands and for the agent, which regenerates a generated file that conflicts with the repo's own tools.
 
-No release has been published yet, so for now build both images from source with `docker compose up --build`. Once releases start, each one publishes both images, tagged with its version and `latest`: `ghcr.io/agent-labs-dev/mergeloop`, the orchestrator, and `ghcr.io/agent-labs-dev/mergeloop-job`. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/agent-labs-dev/mergeloop-job:<version>`.
+Until a release is published, build both images from source with `docker compose up --build`. Each release publishes both images, tagged with its version and `latest`: `ghcr.io/ad-atomica/mergeloop`, the orchestrator, and `ghcr.io/ad-atomica/mergeloop-job`. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/ad-atomica/mergeloop-job:<version>`.
 
 ## On GCP
 

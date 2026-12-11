@@ -1,7 +1,7 @@
 ---
 title: The You tab is down to four folders
 kind: improved
-pr: 165
+pr: https://github.com/agent-labs-dev/mergeloop/pull/165
 image: /changelog/you-command-center/after.png
 ---
 

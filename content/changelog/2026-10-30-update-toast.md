@@ -1,7 +1,7 @@
 ---
 title: The dashboard tells you when a new version is out
 kind: new
-pr: 135
+pr: https://github.com/agent-labs-dev/mergeloop/pull/135
 image: /changelog/update-toast/toast.png
 ---
 

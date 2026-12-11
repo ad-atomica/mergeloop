@@ -18,7 +18,7 @@ use crate::blog::{Analytics, escape, page};
 #[allow_missing = true]
 struct Entries;
 
-const REPO: &str = "https://github.com/agent-labs-dev/mergeloop";
+const REPO: &str = "https://github.com/ad-atomica/mergeloop";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
@@ -54,10 +54,47 @@ pub struct Entry {
     /// `YYYY-MM-DD`, from the file name.
     pub date: String,
     pub kind: Kind,
-    pub pr: Option<u32>,
+    pub pr: Option<Pr>,
     /// A path under `ui/public`, such as `/changelog/you-tab/needs-you.png`.
     pub image: Option<String>,
     pub body: String,
+}
+
+/// The PR an entry links: this repo's by number, or another repo's by its URL, as the entries
+/// from before the fork link upstream's.
+#[derive(Debug, PartialEq)]
+pub struct Pr {
+    /// `owner/name`, when the PR is not this repo's.
+    pub repo: Option<String>,
+    pub number: u32,
+}
+
+impl Pr {
+    /// `7`, or `https://github.com/<owner>/<name>/pull/7`.
+    fn parse(value: &str) -> Result<Self, String> {
+        let number = |n: &str| {
+            n.parse()
+                .map_err(|_| format!("pr {value:?} is not a number or a GitHub PR's URL"))
+        };
+        let Some(path) = value.strip_prefix("https://github.com/") else {
+            return Ok(Pr {
+                repo: None,
+                number: number(value)?,
+            });
+        };
+        let name_ok = |s: &str| {
+            !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        };
+        match path.split('/').collect::<Vec<_>>()[..] {
+            [owner, name, "pull", n] if name_ok(owner) && name_ok(name) => Ok(Pr {
+                repo: Some(format!("{owner}/{name}")),
+                number: number(n)?,
+            }),
+            _ => Err(format!("pr {value:?} is not a number or a GitHub PR's URL")),
+        }
+    }
 }
 
 /// Answers `/changelog` and `/changelog/<slug>`. `None` for any other path, including the
@@ -176,13 +213,7 @@ pub fn parse(stem: &str, source: &str) -> Result<Entry, String> {
                     other => return Err(format!("kind {other:?} is not new, improved or fixed")),
                 })
             }
-            "pr" => {
-                pr = Some(
-                    value
-                        .parse()
-                        .map_err(|_| format!("pr {value:?} is not a number"))?,
-                )
-            }
+            "pr" => pr = Some(Pr::parse(value)?),
             "image" => {
                 if !value.starts_with("/changelog/") {
                     return Err(format!("image {value:?} must be under /changelog/"));
@@ -268,8 +299,15 @@ fn pill(kind: Kind) -> String {
 }
 
 fn pr_link(e: &Entry) -> String {
-    e.pr.map(|n| format!("<a class=\"pr\" href=\"{REPO}/pull/{n}\">#{n}</a>"))
-        .unwrap_or_default()
+    let Some(Pr { repo, number }) = &e.pr else {
+        return String::new();
+    };
+    match repo {
+        None => format!("<a class=\"pr\" href=\"{REPO}/pull/{number}\">#{number}</a>"),
+        Some(r) => format!(
+            "<a class=\"pr\" href=\"https://github.com/{r}/pull/{number}\">{r}#{number}</a>"
+        ),
+    }
 }
 
 fn picture(e: &Entry) -> String {
@@ -454,8 +492,31 @@ mod tests {
                 e.kind,
                 e.pr
             ),
-            ("a-b", "2026-10-30", "A: B", Kind::Fixed, Some(7))
+            (
+                "a-b",
+                "2026-10-30",
+                "A: B",
+                Kind::Fixed,
+                Some(Pr {
+                    repo: None,
+                    number: 7
+                })
+            )
         );
+        let upstream = "---\ntitle: T\nkind: new\npr: https://github.com/agent-labs-dev/mergeloop/pull/425\n---\n";
+        let e = parse("2026-10-30-a", upstream).unwrap();
+        assert_eq!(
+            e.pr,
+            Some(Pr {
+                repo: Some("agent-labs-dev/mergeloop".into()),
+                number: 425
+            })
+        );
+        assert!(pr_link(&e).contains(
+            "href=\"https://github.com/agent-labs-dev/mergeloop/pull/425\">agent-labs-dev/mergeloop#425<"
+        ));
+        let own = parse("2026-10-30-a", ok).unwrap();
+        assert!(pr_link(&own).contains(&format!("href=\"{REPO}/pull/7\">#7<")));
         for (stem, bad) in [
             ("a-b", ok),
             ("2026-10-30-A_b", ok),
@@ -465,6 +526,18 @@ mod tests {
             ("2026-10-30-a", "---\ntitle: T\n---\n"),
             ("2026-10-30-a", "---\ntitle: T\nkind: shiny\n---\n"),
             ("2026-10-30-a", "---\ntitle: T\nkind: new\npr: #7\n---\n"),
+            (
+                "2026-10-30-a",
+                "---\ntitle: T\nkind: new\npr: https://github.com/o/r/issues/7\n---\n",
+            ),
+            (
+                "2026-10-30-a",
+                "---\ntitle: T\nkind: new\npr: https://github.com/o\"x/r/pull/7\n---\n",
+            ),
+            (
+                "2026-10-30-a",
+                "---\ntitle: T\nkind: new\npr: https://example.com/o/r/pull/7\n---\n",
+            ),
             (
                 "2026-10-30-a",
                 "---\ntitle: T\nkind: new\nimage: /x.png\n---\n",

@@ -1,7 +1,7 @@
 ---
 title: Queue, priority and remove clicks show at once
 kind: improved
-pr: 129
+pr: https://github.com/agent-labs-dev/mergeloop/pull/129
 image: /changelog/fast-clicks/after.png
 ---
 

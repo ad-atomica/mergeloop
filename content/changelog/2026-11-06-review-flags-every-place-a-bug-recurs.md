@@ -1,7 +1,7 @@
 ---
 title: A bug that recurs is one finding, with every place it is
 kind: improved
-pr: 276
+pr: https://github.com/agent-labs-dev/mergeloop/pull/276
 image: /changelog/review-flags-every-place-a-bug-recurs/after.png
 ---
 

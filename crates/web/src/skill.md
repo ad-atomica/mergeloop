@@ -24,11 +24,11 @@ When the `mergeloop` MCP server is connected (an older connection may be named `
 Land a PR with the `mergeloop` command instead of the steps below. If it is not on the PATH, install it, for macOS or Linux:
 
 ```sh
-mkdir -p ~/.local/bin && gh release download cli-latest -R agent-labs-dev/mergeloop \
+mkdir -p ~/.local/bin && gh release download cli-latest -R ad-atomica/mergeloop \
   -p "mergeloop-$(uname -s)-$(uname -m).tar.gz" -O - | tar -xz -C ~/.local/bin
 ```
 
-Call it as `~/.local/bin/mergeloop` when that is not on the PATH. It acts as `gh auth token`, against `https://mergeloop.ai`; a self-hosted MergeLoop sets `MERGELOOP_URL`. Then run `mergeloop` (the current branch's PR, or `mergeloop <number>`) in the background. It queues the PR, and exits once the PR needs something of you, printing a `brief` of what to do and a `then` to run once done. Do what the brief says, run `then`, and go on until it exits 10, merged, or 11, ejected. Exit 12 means it waits on a human: tell the user what for, and run `then` again in the background, since the PR is still queued. Over MCP alone, `next_need` is the same loop.
+Call it as `~/.local/bin/mergeloop` when that is not on the PATH. It acts as `gh auth token`, against the MergeLoop server that `MERGELOOP_URL` names. When `MERGELOOP_URL` is unset, it refuses to run: ask the user for their MergeLoop server's URL. Then run `mergeloop` (the current branch's PR, or `mergeloop <number>`) in the background. It queues the PR, and exits once the PR needs something of you, printing a `brief` of what to do and a `then` to run once done. Do what the brief says, run `then`, and go on until it exits 10, merged, or 11, ejected. Exit 12 means it waits on a human: tell the user what for, and run `then` again in the background, since the PR is still queued. Over MCP alone, `next_need` is the same loop.
 
 ## What the queue does
 
@@ -98,7 +98,7 @@ A PR with no unresolved thread and nothing asked of a human goes on to the queue
 
 - Never resolve a "For a human" thread, or approve your own PR. Each would answer your own review.
 - After three reviews in a row that send findings back, the next one asks a human about what is still left. Don't try to beat it with a fourth fix: mark those `needs-human`.
-- To have the reviewer settle a finding now rather than on the next push, reply in its thread mentioning MergeLoop's App, as the review's summary names it (`@merge-loop` on mergeloop.ai), with why it doesn't apply. The agent reads the code again and answers in the thread, ending `VERDICT: withdrawn` (the finding was wrong), `VERDICT: intended` (the code does what its author meant), or `VERDICT: stands`. Either of the first two lifts the finding and resolves its thread.
+- To have the reviewer settle a finding now rather than on the next push, reply in its thread mentioning MergeLoop's App, as the review's summary names it, with why it doesn't apply. The agent reads the code again and answers in the thread, ending `VERDICT: withdrawn` (the finding was wrong), `VERDICT: intended` (the code does what its author meant), or `VERDICT: stands`. Either of the first two lifts the finding and resolves its thread.
 - A finding about what wasn't checked, such as "never run on a device" or "no tests cover this", is yours to close while you can: run it, or write the test, and say what you ran in its reply. Only when you can't, such as having no device, is it `needs-human`, and it says what a human would have to run.
 
 ### The ledger

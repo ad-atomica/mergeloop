@@ -1,7 +1,7 @@
 ---
 title: Each developer's merges, ejects and queue time on History
 kind: new
-pr: 100
+pr: https://github.com/agent-labs-dev/mergeloop/pull/100
 image: /changelog/developers/developer.png
 ---
 

@@ -1,7 +1,7 @@
 ---
 title: Update every repo from one button
 kind: new
-pr: 191
+pr: https://github.com/agent-labs-dev/mergeloop/pull/191
 image: /changelog/update-all-repos/after.png
 ---
 
