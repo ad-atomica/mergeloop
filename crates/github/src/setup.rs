@@ -83,6 +83,8 @@ pub fn manifest(public_url: &str, owner: &str) -> Value {
             "contents": "write",
             // Classic branch protection: its required checks, and whether the trunk is strict.
             "administration": "read",
+            // Who is in the organization, when `MERGEPATROL_ALLOWED_ORG` lets only them in.
+            "members": "read",
             "pull_requests": "write",
             "issues": "write",
             "checks": "read",

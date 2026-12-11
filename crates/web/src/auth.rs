@@ -1,8 +1,8 @@
 //! Who may use the dashboard.
 //!
-//! Anyone with a GitHub account can sign in. A user sees the workspaces (installations of the
-//! App) that GitHub lets them access, as of their sign-in, and in each only the repos GitHub
-//! lets them read.
+//! Anyone with a GitHub account can sign in, or only the members of `AppState::allowed_org`. A
+//! user sees the workspaces (installations of the App) that GitHub lets them access, as of their
+//! sign-in, and in each only the repos GitHub lets them read.
 //!
 //! Self-hosted, before the GitHub App exists: the server logs a setup token, and whoever has it
 //! creates the App (the manifest flow). The hosted App comes from the environment instead.
@@ -305,9 +305,10 @@ fn signed_in(session: Session, token_hash: String) -> Option<SignedIn> {
     }
 }
 
-/// Who calls the API: a signed-in user, or anyone with a GitHub token, as a CI job or a coding
-/// agent calls. MergeLoop cannot tell which installations a GitHub token reaches: it reaches
-/// only the repos GitHub lets it read, and calls across a workspace need a sign-in.
+/// Who calls the API: a signed-in user, or anyone with a GitHub token (any member, with
+/// `AppState::allowed_org`), as a CI job or a coding agent calls. MergeLoop cannot tell which
+/// installations a GitHub token reaches: it reaches only the repos GitHub lets it read, and calls
+/// across a workspace need a sign-in.
 pub(crate) enum Caller {
     User(SignedIn),
     Token(String),
@@ -468,6 +469,44 @@ impl Caller {
     }
 }
 
+/// The GitHub user is not in the organization that `AppState::allowed_org` names.
+#[derive(Debug)]
+struct NotAllowed(Arc<str>);
+
+impl std::fmt::Display for NotAllowed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Only members of the GitHub organization {} can use this MergeLoop.",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotAllowed {}
+
+/// `NotAllowed` for a GitHub user outside the organization MergeLoop is for, when it is for one.
+/// An error too when GitHub does not say.
+async fn check_allowed(state: &AppState, login: &str) -> anyhow::Result<()> {
+    let Some(org) = &state.allowed_org else {
+        return Ok(());
+    };
+    // GitHub's logins ignore case.
+    let key = login.to_lowercase();
+    if state.seen.strangers.get(&key).is_none() {
+        let creds = state
+            .app_credentials()
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no GitHub App yet"))?;
+        if state.github.app(&creds)?.is_org_member(org, login).await? {
+            return Ok(());
+        }
+        // A stranger who keeps asking spends none of the App's rate limit.
+        state.seen.strangers.put(key, ());
+    }
+    Err(NotAllowed(org.clone()).into())
+}
+
 impl FromRequestParts<AppState> for Caller {
     type Rejection = ApiError;
 
@@ -517,7 +556,8 @@ pub(crate) async fn bearer_caller(
     Ok(None)
 }
 
-/// Whether GitHub takes the token, as it said within `SEEN_FOR`.
+/// Whether GitHub takes the token, as it said within `SEEN_FOR`. An error when its user may not
+/// use this MergeLoop.
 async fn token_works(state: &AppState, token: &str) -> Result<bool, ApiError> {
     let key = hash(token);
     if state.seen.tokens.get(&key).is_some() {
@@ -525,6 +565,15 @@ async fn token_works(state: &AppState, token: &str) -> Result<bool, ApiError> {
     }
     if !state.github.as_user(token)?.token_works().await? {
         return Ok(false);
+    }
+    if state.allowed_org.is_some() {
+        let login = Caller::Token(token.to_owned()).login(state).await?;
+        check_allowed(state, &login)
+            .await
+            .map_err(|e| match e.downcast::<NotAllowed>() {
+                Ok(e) => ApiError::Status(StatusCode::FORBIDDEN, e.to_string()),
+                Err(e) => e.into(),
+            })?;
     }
     state.seen.tokens.put(key, ());
     Ok(true)
@@ -564,7 +613,7 @@ const SEEN_FOR: Duration = Duration::from_secs(300);
 /// its own.
 #[derive(Default)]
 pub(crate) struct Seen {
-    /// The tokens GitHub takes, by their hash.
+    /// The tokens GitHub takes, of users who may use this MergeLoop, by their hash.
     tokens: Recent<String, ()>,
     /// The repos each token can read.
     reads: Recent<(String, RepoName), ()>,
@@ -576,6 +625,9 @@ pub(crate) struct Seen {
     admins: Recent<(String, RepoName), bool>,
     /// The repos each token's user may push to.
     writers: Recent<(String, RepoName), ()>,
+    /// The logins, in lowercase, that are not in the organization MergeLoop is for. A member is
+    /// not kept, so one who leaves is refused at the next check.
+    strangers: Recent<String, ()>,
     /// The account ID of each login.
     pub(crate) user_ids: Recent<String, u64>,
 }
@@ -950,6 +1002,7 @@ pub(crate) async fn login_callback(
             .await?;
         let as_user = state.github.as_user(&user_token.access_token)?;
         let user = as_user.user().await?;
+        check_allowed(&state, &user.login).await?;
         let installations = as_user.installations().await?;
         save_workspaces(&state, &installations).await?;
         destination = install_destination(&headers, &installations);
@@ -1134,6 +1187,18 @@ async fn session_of(state: &AppState, token: &str) -> anyhow::Result<Option<Sess
     let now = unix_now();
     if !check_due(&session, now) {
         return Ok(Some(session));
+    }
+    // Every request asks, whichever of them checks the rest below: when GitHub does not say, the
+    // session is kept but lets nobody in.
+    if let SessionKind::User { login, .. } = &session.kind
+        && let Err(e) = check_allowed(state, login).await
+    {
+        if !e.is::<NotAllowed>() {
+            return Err(e.context("could not check who may use this MergeLoop"));
+        }
+        tracing::info!("a session ended: its user left the organization");
+        state.store.delete_session(&token_hash).await?;
+        return Ok(None);
     }
     // Another request is checking it: this one goes on with what the session has.
     if !state

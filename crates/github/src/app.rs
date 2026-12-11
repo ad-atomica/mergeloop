@@ -204,13 +204,39 @@ impl App {
 
     /// The installation of this App on `repo`. `None` when it is not installed there.
     pub async fn installation_for(&self, repo: &RepoName) -> Result<Option<Installation>> {
+        self.installation_at(&format!("/repos/{repo}/installation"))
+            .await
+    }
+
+    /// Whether GitHub user `login` is a member of the organization `org`. An error when the App
+    /// is not installed on `org`, or may not read its members.
+    pub async fn is_org_member(&self, org: &str, login: &str) -> Result<bool> {
+        let installation = self
+            .installation_at(&format!("/orgs/{org}/installation"))
+            .await?
+            .with_context(|| format!("the GitHub App is not installed on {org}"))?;
+        // Not `/members/{login}`: GitHub can answer that with a redirect to the public members,
+        // which would be a no for a private one.
+        let path = format!("/orgs/{org}/memberships/{login}");
+        let res = installation.request(Method::GET, &path, None).await?;
+        match res.status {
+            // Not `pending`, who is invited and not in yet, nor a `billing_manager`.
+            StatusCode::OK => Ok(res.body["state"] == "active"
+                && matches!(res.body["role"].as_str(), Some("admin" | "member"))),
+            StatusCode::NOT_FOUND => Ok(false),
+            status => bail!("GET {path}: {status} {}", res.body),
+        }
+    }
+
+    /// The installation of this App that GitHub gives at `path`. `None` without one.
+    async fn installation_at(&self, path: &str) -> Result<Option<Installation>> {
         #[derive(Deserialize)]
         struct Inst {
             id: u64,
         }
         let res = self
             .http
-            .get(format!("{}/repos/{repo}/installation", self.api))
+            .get(format!("{}{path}", self.api))
             .bearer_auth(self.jwt()?)
             .headers(api_headers())
             .send()

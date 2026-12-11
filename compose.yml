@@ -2,11 +2,12 @@
 services:
   mergeloop:
     build: { context: ., target: orchestrator }
-    # The dashboard has its own sign-in, but this is a spike: keep it on this machine.
+    # On this machine only. To publish the dashboard, put HTTPS in front of it.
     ports:
       - "127.0.0.1:8080:8080"
       # The model API proxy, for the jobs. On the sandbox network, only its gateway reaches
-      # the host: deploy/sandbox-host.sh says what to set.
+      # the host: deploy/sandbox-host.sh says what to set. By default it is open on every network
+      # interface: see MERGEPATROL_JOB_PROXY_PUBLISH in README.md before a public machine.
       - "${MERGEPATROL_JOB_PROXY_PUBLISH:-8081}:8081"
     secrets: [secret_key]
     volumes:
@@ -25,6 +26,7 @@ services:
       MERGEPATROL_EFFORT: ${MERGEPATROL_EFFORT:-}
       MERGEPATROL_MAX_JOBS: ${MERGEPATROL_MAX_JOBS:-}
       MERGEPATROL_PREP: ${MERGEPATROL_PREP:-}
+      MERGEPATROL_ALLOWED_ORG: ${MERGEPATROL_ALLOWED_ORG:-}
       MERGEPATROL_EXECUTOR: docker
       MERGEPATROL_JOB_IMAGE: mergepatrol-job:latest
       # On Linux with gVisor installed (see deploy/sandbox-host.sh): runsc, mergepatrol-jobs,
