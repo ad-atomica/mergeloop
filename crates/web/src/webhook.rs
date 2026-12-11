@@ -32,13 +32,8 @@ pub(crate) async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let Some(secret) = state
-        .app_credentials()
-        .await?
-        .and_then(|app| app.webhook_secret)
-        // An HMAC under the empty key is one anybody can make: an empty secret is none.
-        .filter(|secret| !secret.is_empty())
-    else {
+    let app = state.app_credentials().await?;
+    let Some(secret) = app.as_ref().and_then(|app| app.webhook_secret()) else {
         return Err(ApiError::Status(
             StatusCode::NOT_FOUND,
             "webhooks are not set up".into(),
@@ -48,7 +43,7 @@ pub(crate) async fn receive(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if !signed(&secret, &body, signature) {
+    if !signed(secret, &body, signature) {
         return Err(ApiError::Status(
             StatusCode::UNAUTHORIZED,
             "bad signature".into(),

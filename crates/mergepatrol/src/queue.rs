@@ -1956,7 +1956,7 @@ async fn fork_pin(
 pub(crate) async fn webhooks(ctx: &Ctx) -> Result<bool> {
     let secret = app_credentials(ctx)
         .await?
-        .is_some_and(|app| app.webhook_secret.is_some());
+        .is_some_and(|app| app.webhook_secret().is_some());
     Ok(secret && ctx.config.public_url.starts_with("https://"))
 }
 
