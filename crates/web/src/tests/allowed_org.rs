@@ -5,7 +5,7 @@ use super::*;
 /// GitHub, where every sign-in and token is ana's. `member` is its answer to whether ana, or ada,
 /// whose sessions are old, is in the organization `acme`.
 async fn github(member: u16) -> GitHub {
-    github_says(member, r#"{"state":"active"}"#).await
+    github_says(member, r#"{"state":"active","role":"member"}"#).await
 }
 
 async fn github_says(member: u16, body: &'static str) -> GitHub {
@@ -98,8 +98,15 @@ async fn anyone_else_is_refused(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn someone_invited_is_not_a_member_yet(pool: PgPool) {
-    let invited = github_says(200, r#"{"state":"pending"}"#).await;
+    let invited = github_says(200, r#"{"state":"pending","role":"member"}"#).await;
     let router = for_org("acme", pool, invited).await;
+    assert_sign_in_fails(&router, "Only%20members").await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_billing_manager_is_not_a_member(pool: PgPool) {
+    let billing = github_says(200, r#"{"state":"active","role":"billing_manager"}"#).await;
+    let router = for_org("acme", pool, billing).await;
     assert_sign_in_fails(&router, "Only%20members").await;
 }
 

@@ -215,13 +215,14 @@ impl App {
             .installation_at(&format!("/orgs/{org}/installation"))
             .await?
             .with_context(|| format!("the GitHub App is not installed on {org}"))?;
-        // Not `/members/{login}`, which answers an App that may not read members with a redirect to
-        // the public ones: a no, for a private member.
+        // Not `/members/{login}`: GitHub can answer that with a redirect to the public members,
+        // which would be a no for a private one.
         let path = format!("/orgs/{org}/memberships/{login}");
         let res = installation.request(Method::GET, &path, None).await?;
         match res.status {
-            // Or `pending`: invited, and not in yet.
-            StatusCode::OK => Ok(res.body["state"] == "active"),
+            // Not `pending`, who is invited and not in yet, nor a `billing_manager`.
+            StatusCode::OK => Ok(res.body["state"] == "active"
+                && matches!(res.body["role"].as_str(), Some("admin" | "member"))),
             StatusCode::NOT_FOUND => Ok(false),
             status => bail!("GET {path}: {status} {}", res.body),
         }
