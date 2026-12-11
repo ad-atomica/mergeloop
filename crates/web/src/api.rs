@@ -1727,7 +1727,7 @@ pub(crate) async fn propose_repo_config(
 ) -> Result<Json<UpdatePullView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let settings = RepoSettings::from(body);
     settings
@@ -2078,7 +2078,7 @@ pub(crate) async fn update_repo_skill(
 ) -> Result<Json<UpdatePullView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let gh = installation(&app, id).await?;
     let (skill, base) = repo_skill(&gh, &repo).await?;
@@ -2277,7 +2277,7 @@ pub(crate) async fn update_repo(
 ) -> Result<Json<RepoUpdateView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let skip = |why: String| {
         Ok(Json(RepoUpdateView {

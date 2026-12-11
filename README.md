@@ -278,9 +278,9 @@ Derived commands guide the agents; they never eject a PR. Only commands declared
 
 A fix runs in the sandbox, like a rebase, while the PR keeps its place at the head of the queue. It may change any file except those under `.github/` and `.mergeloop/`. The agent gets each failed check's output and annotations, and for a GitHub Actions job, the end of its log. The log needs the App's `actions: read` permission: an App created before this permission existed must be given it on GitHub, or the agent works from the output alone.
 
-A repo queues once its default branch has the file. MergeLoop looks for it in every repo every 5 minutes, and at once when a push webhook adds or removes it. **Turn on** and **Turn off** in **Settings** override the file, until you choose **Follow the config file**.
+A repo queues once its default branch has the file. MergeLoop looks for it in every repo every 5 minutes, and at once when a push webhook adds or removes it. **Turn on** and **Turn off** in **Settings** override the file, until you choose **Follow the config file**. They need admin access to the repo.
 
-The dashboard edits the file through PRs. **Set up** opens a PR that adds a file with nothing but its version, and the `mergeloop` agent skill at `.agents/skills/mergeloop/SKILL.md` and `.claude/skills/mergeloop/SKILL.md`, so coding agents in the repo queue their PRs rather than merge them. A change to a repo's settings opens one that writes only what differs from the workspace. Both come from the branch `mergeloop/config`: a second change updates the open PR. A repo that queues gets the PR queued too, as does the PR that updates its skill, so it goes through review and checks like any other PR. The queue uses the new settings once the PR merges.
+The dashboard edits the file through PRs. **Set up** opens a PR that adds a file with nothing but its version, and the `mergeloop` agent skill at `.agents/skills/mergeloop/SKILL.md` and `.claude/skills/mergeloop/SKILL.md`, so coding agents in the repo queue their PRs rather than merge them. A change to a repo's settings opens one that writes only what differs from the workspace. Both come from the branch `mergeloop/config`: a second change updates the open PR. A repo that queues gets the PR queued too, as does the PR that updates its skill, so it goes through review and checks like any other PR. The queue uses the new settings once the PR merges. Opening or updating these PRs needs push access to the repo.
 
 **Update all** in **Settings** brings every queuing repo up to date at once, and says what it did to each. For a repo behind, it opens a PR that rewrites the config file the way MergeLoop writes it now, keeping only what differs from the workspace, and a PR that writes the current skill, then queues them, so they go through the repo's review and checks like any other PR. It skips a repo with no config file, or one that does not parse. It leaves alone an open settings PR that changes the settings or would lose comments, and opens but does not queue a new PR that would drop comments from the file. Run it again as often as you like: a repo up to date gets no PR.
 
@@ -363,7 +363,7 @@ A GitHub token reaches only the repos GitHub lets it read: MergeLoop cannot tell
 | `get_history_stats` | The queue's numbers over a window | Yes |
 | `get_review_stats` | How the agent's review did over a window: what became of each change it asked for, reviews to pass, time asked of people | Yes |
 | `list_repos` | The workspace's repos, and whether each queues | Yes |
-| `set_repo` | Turns a repo's queue on or off, or back to following its config file | Or a token with admin on the repo |
+| `set_repo` | Turns a repo's queue on or off, or back to following its config file: needs admin on the repo | Or a token with admin on the repo |
 | `pull_status` | Where a PR is, as `/api/v1` below says, and its latest events, failed jobs that passed on a rerun included | |
 | `next_need` | What a PR needs next from the agent that queued it, with what to do: waits for a newer one with `after` and `wait` | |
 | `queue_pull` | Queues a PR, or its stack. `priority` puts it at the front. Says when it goes on hold whatever the PR, or the agent has no model key | |
@@ -371,10 +371,10 @@ A GitHub token reaches only the repos GitHub lets it read: MergeLoop cannot tell
 | `get_agent_review` | The agent's review of the exact GitHub head currently published for a queued PR: what it found, what it sent back to the author, and what it asks a human | |
 | `retry_agent_review` | Retry a failed automatic review of the exact current head, as its author, within the retry limit; refused when the agent refused the PR (a fork, or too large) or the review ran out of its time or turns | Yes |
 | `get_repo_config` | A repo's queue settings | |
-| `propose_repo_config` | Opens a PR that changes a repo's queue settings | Yes |
+| `propose_repo_config` | Opens a PR that changes a repo's queue settings: needs push access to the repo | Yes |
 | `get_repo_skill` | Whether a repo has the current `mergeloop` agent skill | |
-| `update_repo_skill` | Opens a PR that updates a repo's `mergeloop` agent skill | Yes |
-| `update_repo` | Opens and queues the PRs that bring a queuing repo up to the latest settings and agent skill | Yes |
+| `update_repo_skill` | Opens a PR that updates a repo's `mergeloop` agent skill: needs push access to the repo | Yes |
+| `update_repo` | Opens and queues the PRs that bring a queuing repo up to the latest settings and agent skill: needs push access to the repo | Yes |
 | `get_repo_defaults` | What the workspace's repos follow where their config files say nothing | Yes |
 | `set_repo_defaults` | Sets what the workspace's repos follow, at once and with no PR | Yes |
 | `get_settings` | Which model API keys and ChatGPT login the workspace has | Yes |
