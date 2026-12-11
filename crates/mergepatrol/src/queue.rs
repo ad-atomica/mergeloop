@@ -25,8 +25,8 @@ use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_P
 use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
-    App, AppCredentials, BranchMerge, BranchMove, CheckState, FailedJob, Installation,
-    MergeOutcome, PullRequest, RateLimited, RepoSnapshot, RerunRefused,
+    App, AppCredentials, BranchMerge, BranchMove, CheckState, DeleteRefused, FailedJob,
+    Installation, MergeOutcome, PullRequest, RateLimited, RepoSnapshot, RerunRefused,
 };
 use mergepatrol_store::{AgentTask, Change, GITHUB_APP, LaneKey, PgStore, Scope, Store, Vault};
 use parking_lot::Mutex;
@@ -1328,7 +1328,7 @@ async fn tick_lane(
             run_batch(ctx, &settings, gh, &key, &snap, &mut lane, batch).await?;
             return Ok(Ran::Job);
         }
-        gh.delete_branch(repo, &branch).await?;
+        clean_up(gh, repo, &branch).await?;
         lane.stop();
         ctx.store.save_lane(&key, &lane).await?;
     }
@@ -2679,7 +2679,7 @@ async fn build_batch(
         }
     }
     if steps.len() < 2 {
-        gh.delete_branch(repo, &branch).await?;
+        clean_up(gh, repo, &branch).await?;
         lane.batch_branch = None;
         ctx.store.save_lane(key, lane).await?;
         return Ok(None);
@@ -2736,6 +2736,19 @@ enum Tested {
     Stale(String),
 }
 
+/// Deletes a branch MergeLoop is done with. One GitHub will not delete, as a ruleset says, stays
+/// where it is, with any draft PR it heads, and a warning: it is no reason to hold up the lane.
+/// Any other failure may pass next time, and is the caller's.
+async fn clean_up(gh: &dyn GitHub, repo: &RepoName, branch: &str) -> Result<()> {
+    match gh.delete_branch(repo, branch).await {
+        Err(e) if e.is::<DeleteRefused>() => {
+            tracing::warn!(repo = %repo, branch, error = %format!("{e:#}"), "left a branch GitHub will not delete");
+            Ok(())
+        }
+        deleted => deleted,
+    }
+}
+
 /// Puts a batch through CI on a draft PR. When it passes, merges its units in order, each only
 /// while the trunk comes out as the tree the batch tested. The units it does not finish go back
 /// to their places.
@@ -2763,7 +2776,7 @@ async fn run_batch(
     }
     ctx.job_errors.clear(key, first);
     // Deleting the branch closes the draft PR.
-    gh.delete_branch(repo, &batch.branch).await?;
+    clean_up(gh, repo, &batch.branch).await?;
     lane.stop();
     ctx.store.save_lane(key, lane).await?;
     result
@@ -4476,8 +4489,7 @@ impl JobSandbox<'_> {
             merged,
         } = done;
         for i in &moved {
-            gh.delete_branch(&key.repo, &restack_branch(&unit.layers[*i]))
-                .await?;
+            clean_up(gh, &key.repo, &restack_branch(&unit.layers[*i])).await?;
         }
         if let Err(e) = result {
             // Not the PR's failure: the caller runs it again, as for any error outside the PR.

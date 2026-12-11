@@ -348,6 +348,19 @@ pub struct TreeEntry {
     pub sha: Option<String>,
 }
 
+/// GitHub will not delete a ref, as a ruleset or a branch protection says: sending the request
+/// again would not change that.
+#[derive(Debug)]
+pub struct DeleteRefused(pub String);
+
+impl std::fmt::Display for DeleteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub refused to delete {}", self.0)
+    }
+}
+
+impl std::error::Error for DeleteRefused {}
+
 /// Whether a delete's answer says the ref is not there: a 404, or a 422 that says it does not
 /// exist. Any other 422, such as a ruleset's or a branch protection's refusal, is a failure.
 fn ref_gone(res: &crate::app::Response) -> bool {
@@ -965,7 +978,7 @@ impl Installation {
         Ok(())
     }
 
-    /// Deletes the full ref `name`, if it is there.
+    /// Deletes the full ref `name`, if it is there. A [`DeleteRefused`] when GitHub will not.
     pub async fn delete_ref(&self, repo: &RepoName, name: &str) -> Result<()> {
         let name = name.strip_prefix("refs/").context("a full ref")?;
         let res = self
@@ -976,7 +989,11 @@ impl Installation {
             )
             .await?;
         if !res.status.is_success() && !ref_gone(&res) {
-            anyhow::bail!("delete ref {name}: {} {}", res.status, res.body);
+            let why = format!("{name}: {} {}", res.status, res.body);
+            if res.status.is_client_error() {
+                return Err(DeleteRefused(why).into());
+            }
+            anyhow::bail!("delete ref {why}");
         }
         Ok(())
     }
@@ -1117,7 +1134,8 @@ impl Installation {
         Ok(())
     }
 
-    /// Deletes `branch`, if it is there. GitHub closes the PRs it heads.
+    /// Deletes `branch`, if it is there. GitHub closes the PRs it heads. A [`DeleteRefused`] when
+    /// GitHub will not.
     pub async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()> {
         let res = self
             .request(
@@ -1127,7 +1145,11 @@ impl Installation {
             )
             .await?;
         if !res.status.is_success() && !ref_gone(&res) {
-            anyhow::bail!("delete branch {branch}: {} {}", res.status, res.body);
+            let why = format!("{branch}: {} {}", res.status, res.body);
+            if res.status.is_client_error() {
+                return Err(DeleteRefused(why).into());
+            }
+            anyhow::bail!("delete branch {why}");
         }
         Ok(())
     }
@@ -2488,7 +2510,9 @@ mod tests {
         gh.delete_branch(&repo, "b").await.unwrap();
         let refused = gh.delete_branch(&repo, "b").await.unwrap_err();
         assert!(refused.to_string().contains("Cannot delete"), "{refused}");
-        assert!(gh.delete_ref(&repo, "refs/heads/b").await.is_err());
+        assert!(refused.is::<DeleteRefused>());
+        let refused = gh.delete_ref(&repo, "refs/heads/b").await.unwrap_err();
+        assert!(refused.is::<DeleteRefused>());
     }
 
     #[tokio::test]

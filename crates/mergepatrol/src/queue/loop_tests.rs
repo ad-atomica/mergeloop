@@ -12,8 +12,8 @@ use mergepatrol_core::{
 use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
 use mergepatrol_github::{
-    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, HeadRepository, JobFailure,
-    ListedCheckRun, ListedWorkflowRun, RepoOwner, RerunRefused, StackRef,
+    BranchMerge, BranchRules, CheckListing, Checks, DeleteRefused, FailedJob, HeadRepository,
+    JobFailure, ListedCheckRun, ListedWorkflowRun, RepoOwner, RerunRefused, StackRef,
 };
 use mergepatrol_store::{
     AgentTask, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord, ExitStats,
@@ -103,6 +103,8 @@ struct State {
     /// The titles of the draft PRs opened, and the branches deleted.
     drafts: Vec<String>,
     deleted: Vec<String>,
+    /// GitHub refuses to delete a branch that is there, as a ruleset does.
+    delete_refused: bool,
     /// Each draft PR's labels, by its number.
     draft_labels: HashMap<PrNumber, Vec<String>>,
     /// The branch each draft PR heads, in the order they opened.
@@ -802,6 +804,9 @@ impl GitHub for Fake {
 
     async fn delete_branch(&self, _: &RepoName, branch: &str) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if s.delete_refused && s.branches.contains_key(branch) {
+            return Err(DeleteRefused(format!("{branch}: Cannot delete this branch")).into());
+        }
         if s.branches.remove(branch).is_some() {
             s.deleted.push(branch.into());
         }
@@ -4793,6 +4798,24 @@ async fn a_batch_pr_runs_its_checks_with_the_labels_its_prs_carry() {
         Some(&(head.clone(), vec!["breaking-api".into()]))
     );
     assert!(runs[..runs.len() - 1].iter().all(|(sha, _)| *sha != head));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_branch_github_will_not_delete_is_left_and_the_lane_goes_on() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.delete_refused = true;
+    }));
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(run.merged(), [1, 2]);
+    assert!(run.gh.with(|s| s.deleted.is_empty()));
+    // The lane is free for the next batch.
+    run.gh.with_mut(|s| {
+        s.add_pr(3);
+        s.add_pr(4);
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2, 3, 4]);
 }
 
 #[tokio::test(start_paused = true)]
