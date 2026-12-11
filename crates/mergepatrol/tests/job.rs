@@ -948,24 +948,7 @@ async fn docker_executor_runs_a_job_in_a_container() {
     std::fs::create_dir(&origin).unwrap();
     let (head, trunk) = remote(&origin, "feature.txt", "other.txt");
 
-    // The container reaches this machine's git daemon through Docker Desktop's host name.
-    // Run `git-daemon` itself, not `git daemon`, so that killing it stops the server.
-    let port = std::net::TcpListener::bind("0.0.0.0:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let exec_path = git(tmp.path(), &["--exec-path"]);
-    let mut daemon = Command::new(Path::new(&exec_path).join("git-daemon"))
-        .args(["--export-all", "--reuseaddr", "--listen=0.0.0.0"])
-        .arg(format!("--port={port}"))
-        .arg(format!(
-            "--base-path={}",
-            tmp.path().canonicalize().unwrap().display()
-        ))
-        .spawn()
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    let (mut daemon, port) = git_daemon(tmp.path());
 
     let mut spec = spec(&origin, &head, &trunk);
     spec.clone_url = format!("git://host.docker.internal:{port}/origin");
@@ -1334,4 +1317,458 @@ async fn a_merge_that_conflicts_has_the_agent_resolve_it_once() {
     let message = git(&check, &["log", "-1", "--format=%B", "result"]);
     assert!(message.contains("Resolved-by: mergeloop"), "{message}");
     assert!(message.contains("Updated-by: mergeloop"), "{message}");
+}
+
+/// The Kelos job image (`docker build --target kelos-job -t mergeloop-kelos-job:latest .`).
+const KELOS_IMAGE: &str = "mergeloop-kelos-job:latest";
+const AGENTS_MD: &str = "KELOS-AGENTS-MD-SENTINEL: the operator's instructions.";
+const REPO_AGENTS_MD: &str = "REPO-AGENTS-MD-SENTINEL: a PR's own instructions.";
+
+/// Serves `base` over `git://` on a free port, to containers through Docker Desktop's host name.
+/// Runs `git-daemon` itself, not `git daemon`, so that killing it stops the server.
+fn git_daemon(base: &Path) -> (std::process::Child, u16) {
+    let port = std::net::TcpListener::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let exec_path = git(base, &["--exec-path"]);
+    let daemon = Command::new(Path::new(&exec_path).join("git-daemon"))
+        .args(["--export-all", "--reuseaddr", "--listen=0.0.0.0"])
+        .arg(format!("--port={port}"))
+        .arg(format!(
+            "--base-path={}",
+            base.canonicalize().unwrap().display()
+        ))
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    (daemon, port)
+}
+
+/// Serves `router` on all interfaces, for containers to reach. Returns its port.
+async fn serve_for_containers(router: axum::Router) -> u16 {
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(axum::serve(listener, router).into_future());
+    port
+}
+
+/// Starts the job as Kelos starts a Task: `/kelos_entrypoint.sh <link>` from the image, as its
+/// user, with the Task's agent definition in the environment. The container stays after it
+/// ends, for the test to look in.
+struct KelosTask {
+    name: String,
+    env: Vec<(String, String)>,
+    plugins: std::path::PathBuf,
+}
+
+struct KelosPod(String);
+
+#[async_trait::async_trait]
+impl mergepatrol_executor::remote::Launch for KelosTask {
+    async fn launch(
+        &self,
+        _: &str,
+        link: &str,
+    ) -> anyhow::Result<Box<dyn mergepatrol_executor::remote::Launched>> {
+        let mut docker = tokio::process::Command::new("docker");
+        docker
+            .args(["run", "-d", "--name", &self.name])
+            .arg("-v")
+            .arg(format!("{}:/kelos/plugin:ro", self.plugins.display()));
+        for (k, v) in &self.env {
+            docker.arg("-e").arg(format!("{k}={v}"));
+        }
+        // A config file that says other than MergeLoop does, to show MergeLoop's flags win, and
+        // says one thing they don't, to show Codex read it. In a pod the file holds only what the
+        // agent definition put there.
+        let decoy = "model = \"decoy-model\"\nmodel_provider = \"openai\"\nmodel_reasoning_effort = \"minimal\"\ndeveloper_instructions = \"USER-CONFIG-SENTINEL\"\n";
+        docker
+            .args(["--entrypoint", "bash", KELOS_IMAGE, "-c"])
+            .arg(format!(
+                "mkdir -p ~/.codex && printf '{decoy}' > ~/.codex/config.toml && exec /kelos_entrypoint.sh \"$1\""
+            ))
+            .args(["kelos", link]);
+        let out = docker.output().await?;
+        anyhow::ensure!(
+            out.status.success(),
+            "docker run: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(Box::new(KelosPod(self.name.clone())))
+    }
+}
+
+#[async_trait::async_trait]
+impl mergepatrol_executor::remote::Launched for KelosPod {
+    async fn ended(&self) -> anyhow::Result<()> {
+        let out = tokio::process::Command::new("docker")
+            .args(["wait", &self.0])
+            .output()
+            .await?;
+        let code = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        anyhow::ensure!(code == "0", "the pod exited {code}");
+        Ok(())
+    }
+}
+
+/// A Responses API that records each request and has the model give up.
+fn fake_responses(seen: std::sync::Arc<parking_lot::Mutex<Vec<String>>>) -> axum::Router {
+    axum::Router::new().fallback(move |uri: axum::http::Uri, body: String| {
+        let seen = seen.clone();
+        async move {
+            if !uri.path().ends_with("/responses") {
+                return (axum::http::StatusCode::NOT_FOUND, [("content-type", "text/plain")], String::new());
+            }
+            seen.lock().push(body);
+            let event = |e: serde_json::Value| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap());
+            let sse = [
+                serde_json::json!({ "type": "response.created", "response": { "id": "r" } }),
+                serde_json::json!({ "type": "response.output_item.done", "item": {
+                    "type": "message", "role": "assistant", "id": "m",
+                    "content": [{ "type": "output_text", "text": "MERGEPATROL_GIVE_UP: the fake model gives up" }],
+                }}),
+                serde_json::json!({ "type": "response.completed", "response": { "id": "r", "usage": {
+                    "input_tokens": 1, "input_tokens_details": null, "output_tokens": 1,
+                    "output_tokens_details": null, "total_tokens": 2,
+                }}}),
+            ]
+            .map(event)
+            .concat();
+            (axum::http::StatusCode::OK, [("content-type", "text/event-stream")], sse)
+        }
+    })
+}
+
+/// A conflicting job, run as a Kelos Task from the Kelos image: the entrypoint installs the
+/// Task's agent definition, runs the job from its link, and Codex reads the definition. Codex
+/// talks to a fake model through MergeLoop's proxy.
+/// Needs Docker, the Kelos image (see `KELOS_IMAGE`), and `git daemon`.
+/// `cargo test -p mergepatrol --test job -- --ignored kelos`
+#[tokio::test]
+#[ignore]
+async fn the_kelos_image_runs_a_job_with_the_tasks_agent_definition() {
+    use std::sync::Arc;
+
+    use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Upstreams};
+    use mergepatrol_executor::remote::{Mailbox, RemoteExecutor};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let origin = tmp.path().join("origin");
+    std::fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-q", "-b", "main"]);
+    commit(&origin, "AGENTS.md", REPO_AGENTS_MD);
+    commit(
+        &origin,
+        "greet.py",
+        "def greet(name):\n    return 'Hello ' + name\n",
+    );
+    git(&origin, &["checkout", "-q", "-b", "pr"]);
+    let head = commit(
+        &origin,
+        "greet.py",
+        "def greet(name):\n    return 'Hi ' + name\n",
+    );
+    git(&origin, &["checkout", "-q", "main"]);
+    let trunk = commit(
+        &origin,
+        "greet.py",
+        "def greet(person):\n    return 'Hello ' + person\n",
+    );
+    let (mut daemon, git_port) = git_daemon(tmp.path());
+
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let model_port = serve_for_containers(fake_responses(seen.clone())).await;
+    let proxy = Arc::new(ApiProxy::new(Upstreams {
+        openai: format!("http://127.0.0.1:{model_port}"),
+        ..Upstreams::default()
+    }));
+    let proxy_port = serve_for_containers(proxy.clone().router()).await;
+    let mailbox = Arc::new(Mailbox::default());
+    let mailbox_port = serve_for_containers(mailbox.clone().router()).await;
+    let granted = proxy.grant(Provider::OpenAi, Credential::ApiKey("sk-test".into()), 100);
+
+    let mut spec = spec(&origin, &head, &trunk);
+    spec.clone_url = format!("git://host.docker.internal:{git_port}/origin");
+    spec.resolver.provider = Provider::OpenAi;
+    spec.resolver.model = "gpt-6.1-sol".into();
+    spec.resolver.api = Some(ApiAccess {
+        base_url: Api::of(Provider::OpenAi, "gpt-6.1-sol")
+            .base_url(&format!("http://host.docker.internal:{proxy_port}")),
+        token: granted.token.clone(),
+        on_plan: false,
+    });
+
+    let plugins = tmp.path().join("plugins");
+    let skill = plugins.join("probe/skills/kelos-probe");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: kelos-probe\ndescription: KELOS-SKILL-SENTINEL, a skill from the Task's plugin.\n---\n\nSay hello.\n",
+    )
+    .unwrap();
+    let job_url = format!("http://host.docker.internal:{mailbox_port}");
+    let name = "mergeloop-kelos-task-test";
+    let _ = Command::new("docker").args(["rm", "-f", name]).output();
+    let executor = RemoteExecutor {
+        mailbox,
+        base_url: job_url.clone(),
+        launch: Box::new(KelosTask {
+            name: name.into(),
+            env: vec![
+                ("MERGELOOP_JOB_URL".into(), job_url),
+                ("KELOS_AGENTS_MD".into(), AGENTS_MD.into()),
+                ("KELOS_PLUGIN_DIR".into(), "/kelos/plugin".into()),
+                (
+                    "KELOS_MCP_SERVERS".into(),
+                    r#"{"mcpServers":{"probe":{"url":"http://127.0.0.1:9/mcp"}}}"#.into(),
+                ),
+            ],
+            plugins,
+        }),
+        timeout: Duration::from_secs(300),
+    };
+    let out = tmp.path().join("out");
+    let result = executor.run("kelos", &spec, &out).await;
+    daemon.kill().unwrap();
+    daemon.wait().unwrap();
+    let logs = Command::new("docker")
+        .args(["logs", name])
+        .output()
+        .unwrap();
+    println!("{}", String::from_utf8_lossy(&logs.stderr));
+    let codex_home = tmp.path().join("codex-home");
+    let copied = Command::new("docker")
+        .args(["cp", &format!("{name}:/home/agent/.codex")])
+        .arg(&codex_home)
+        .output()
+        .unwrap();
+    Command::new("docker")
+        .args(["rm", "-f", name])
+        .output()
+        .unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+
+    // The job ran to its end and uploaded what happened: the fake model gave up.
+    let result = result.unwrap();
+    println!("{result:#?}");
+    let JobOutcome::Failed { reason } = &result.outcome else {
+        panic!("{result:?}")
+    };
+    assert!(reason.contains("the fake model gives up"), "{reason}");
+
+    // The entrypoint installed the agent definition.
+    let read = |p: &str| std::fs::read_to_string(codex_home.join(p)).unwrap();
+    assert_eq!(read("AGENTS.md"), AGENTS_MD);
+    assert!(read("skills/probe:kelos-probe/SKILL.md").contains("KELOS-SKILL-SENTINEL"));
+    assert!(
+        read("config.toml").contains("[mcp_servers.\"probe\"]\nurl = \"http://127.0.0.1:9/mcp\"")
+    );
+
+    // Codex read it and the config file, but not the PR's AGENTS.md, and MergeLoop's settings
+    // beat the config file.
+    let seen = seen.lock();
+    assert!(!seen.is_empty(), "Codex never called the model");
+    for body in seen.iter() {
+        let request: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(request["model"], "gpt-6.1-sol");
+        assert_eq!(request["reasoning"]["effort"], "medium");
+        assert!(body.contains("KELOS-AGENTS-MD-SENTINEL"), "{body}");
+        assert!(body.contains("KELOS-SKILL-SENTINEL"), "{body}");
+        assert!(body.contains("USER-CONFIG-SENTINEL"), "{body}");
+        assert!(!body.contains("REPO-AGENTS-MD-SENTINEL"), "{body}");
+    }
+}
+
+/// The Kelos image refuses a link that is not a job link under `MERGELOOP_JOB_URL`, before any
+/// network call: Kelos's generic webhook checks no signature.
+/// Needs Docker and the Kelos image (see `KELOS_IMAGE`).
+/// `cargo test -p mergepatrol --test job -- --ignored kelos`
+#[tokio::test]
+#[ignore]
+async fn the_kelos_image_refuses_a_link_from_elsewhere() {
+    let ours = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let theirs = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    for l in [&ours, &theirs] {
+        l.set_nonblocking(true).unwrap();
+    }
+    let host = |l: &std::net::TcpListener| {
+        format!(
+            "http://host.docker.internal:{}",
+            l.local_addr().unwrap().port()
+        )
+    };
+    let (base, elsewhere) = (host(&ours), host(&theirs));
+    let token = "0123456789abcdef".repeat(4);
+    let run = |job_url: Option<&str>, link: &str| {
+        let mut docker = tokio::process::Command::new("docker");
+        docker.args(["run", "--rm"]);
+        if let Some(url) = job_url {
+            docker.arg("-e").arg(format!("MERGELOOP_JOB_URL={url}"));
+        }
+        docker.args([KELOS_IMAGE, link]);
+        docker.kill_on_drop(true);
+        docker.output()
+    };
+    let called = |l: &std::net::TcpListener| match l.accept() {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(e) => panic!("{e}"),
+    };
+
+    let port = ours.local_addr().unwrap().port();
+    for (job_url, link) in [
+        (Some(base.as_str()), format!("{elsewhere}/jobs/{token}")),
+        (Some(base.as_str()), format!("{base}0/jobs/{token}")),
+        (
+            Some(base.as_str()),
+            format!(
+                "http://host.docker.internal:{port}@{}/jobs/{token}",
+                &elsewhere[7..]
+            ),
+        ),
+        (
+            Some(base.as_str()),
+            format!("{base}/jobs/{token}/../../api"),
+        ),
+        (Some(base.as_str()), format!("{base}/jobs/{token}?x=1")),
+        (Some(base.as_str()), format!("{base}/jobs/{token}\n")),
+        (Some(base.as_str()), format!("{base}/jobs/{token}/")),
+        (Some(base.as_str()), format!("{base}/jobs/{token}#x")),
+        (Some(base.as_str()), format!("{base}/jobs/%2e%2e")),
+        (Some(base.as_str()), format!("{base}/jobs/..")),
+        (Some(base.as_str()), format!("{base}/jobs/")),
+        (Some(base.as_str()), format!("{base}/other/{token}")),
+        (Some(base.as_str()), String::new()),
+        (Some(""), format!("{base}/jobs/{token}")),
+        (None, format!("{base}/jobs/{token}")),
+    ] {
+        // A link let through would hang on `ours`, which never answers.
+        let out = tokio::time::timeout(Duration::from_secs(30), run(job_url, &link))
+            .await
+            .unwrap_or_else(|_| panic!("{link:?} was not refused"))
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{link:?}: {stderr}");
+        assert!(stderr.contains("kelos_entrypoint:"), "{link:?}: {stderr}");
+        assert!(!called(&ours) && !called(&theirs), "{link:?} made a call");
+    }
+
+    // The control: a job link under MERGELOOP_JOB_URL, with trailing slashes on it, is fetched.
+    let job = tokio::spawn(run(
+        Some(&format!("{base}//")),
+        &format!("{base}/jobs/{token}"),
+    ));
+    let mut fetched = false;
+    for _ in 0..100 {
+        if called(&ours) {
+            fetched = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    job.abort();
+    assert!(fetched, "the job link was not fetched");
+    assert!(!called(&theirs));
+}
+
+/// The Kelos image's job stops on the pod's SIGTERM, as it waits for its spec.
+/// Needs Docker and the Kelos image (see `KELOS_IMAGE`).
+/// `cargo test -p mergepatrol --test job -- --ignored kelos`
+#[test]
+#[ignore]
+fn the_kelos_image_stops_on_sigterm() {
+    // Takes the connection and never answers.
+    let silent = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+    let base = format!(
+        "http://host.docker.internal:{}",
+        silent.local_addr().unwrap().port()
+    );
+    let name = "mergeloop-kelos-sigterm-test";
+    let _ = Command::new("docker").args(["rm", "-f", name]).output();
+    let started = Command::new("docker")
+        .args(["run", "-d", "--name", name, "-e"])
+        .arg(format!("MERGELOOP_JOB_URL={base}"))
+        .args([KELOS_IMAGE, &format!("{base}/jobs/token")])
+        .output()
+        .unwrap();
+    assert!(started.status.success(), "{started:?}");
+    // Bounded, so a job that never connects fails the test rather than hanging it.
+    silent.set_nonblocking(true).unwrap();
+    let mut held = None;
+    for _ in 0..150 {
+        match silent.accept() {
+            Ok(conn) => {
+                held = Some(conn);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    if held.is_none() {
+        Command::new("docker")
+            .args(["rm", "-f", name])
+            .output()
+            .unwrap();
+        panic!("the job never asked for its spec");
+    }
+
+    let stopping = std::time::Instant::now();
+    Command::new("docker")
+        .args(["stop", "-t", "20", name])
+        .output()
+        .unwrap();
+    let took = stopping.elapsed();
+    let code = Command::new("docker")
+        .args(["inspect", "-f", "{{.State.ExitCode}}", name])
+        .output()
+        .unwrap();
+    Command::new("docker")
+        .args(["rm", "-f", name])
+        .output()
+        .unwrap();
+    // SIGTERM's own exit, well before Docker gives up and sends SIGKILL (137).
+    assert_eq!(String::from_utf8_lossy(&code.stdout).trim(), "143");
+    assert!(took < Duration::from_secs(10), "{took:?}");
+}
+
+/// The Kelos image runs as UID 61100, with the Codex it pins, and the folders a job writes to are
+/// its own. Needs Docker and the Kelos image (see `KELOS_IMAGE`).
+/// `cargo test -p mergepatrol --test job -- --ignored kelos`
+#[test]
+#[ignore]
+fn the_kelos_image_runs_as_kelos_agent_user_and_can_write_its_folders() {
+    let out = Command::new("docker")
+        .args(["run", "--rm", "--entrypoint", "bash", KELOS_IMAGE, "-c"])
+        .arg(
+            "set -e; id -u; codex --version; \
+             for d in \"$HOME\" \"$HOME/.codex\" \"$CARGO_HOME\" \"$GOPATH\" \"$(go env GOCACHE)\" \"${TMPDIR:-/tmp}/mergepatrol-out\"; do \
+               mkdir -p \"$d\" && touch \"$d/written\" && echo \"$d\"; done",
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "61100",
+            "codex-cli 0.171.0",
+            "/home/agent",
+            "/home/agent/.codex",
+            "/home/agent/.cargo",
+            "/home/agent/go",
+            "/home/agent/.cache/go-build",
+            "/tmp/mergepatrol-out",
+        ]
+    );
 }

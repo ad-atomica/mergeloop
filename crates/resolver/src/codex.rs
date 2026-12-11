@@ -15,6 +15,9 @@ use crate::{
 
 /// The environment variable Codex reads the API key from.
 const KEY_VAR: &str = "MERGEPATROL_API_KEY";
+/// Set to `1` where the job's `~/.codex/config.toml` is the operator's, as the Kelos job image
+/// writes it from the Task's agent definition: Codex then reads it. Elsewhere Codex ignores it.
+const USER_CONFIG_VAR: &str = "MERGEPATROL_CODEX_USER_CONFIG";
 
 /// Runs Codex headless (`codex exec`) in the job's worktree, for models behind the Responses API.
 pub struct CodexResolver {
@@ -35,6 +38,17 @@ pub struct CodexResolver {
 
 impl CodexResolver {
     fn command(&self, workdir: &Path, prompt: String) -> Result<tokio::process::Command> {
+        let user_config = std::env::var_os(USER_CONFIG_VAR).is_some_and(|v| v == "1");
+        self.command_with(workdir, prompt, user_config)
+    }
+
+    /// `user_config`: Codex reads `~/.codex/config.toml`. The flags below still win over it.
+    fn command_with(
+        &self,
+        workdir: &Path,
+        prompt: String,
+        user_config: bool,
+    ) -> Result<tokio::process::Command> {
         let key = self.api_key.clone().with_context(|| {
             format!(
                 "no {} API key: add one in the dashboard settings",
@@ -45,11 +59,14 @@ impl CodexResolver {
         let mut cmd = tokio::process::Command::new("codex");
         cmd.current_dir(workdir).env(KEY_VAR, key);
         cli::bypass_proxy(&mut cmd, &self.base_url);
-        cmd.args(["exec", "--json", "--ephemeral", "--ignore-user-config"])
-            // The job's container is the sandbox, and Codex's own does not run inside gVisor.
-            // Nothing asks for approval: there is nobody to answer.
-            .arg("--dangerously-bypass-approvals-and-sandbox")
-            // Like Claude's `--bare`: no AGENTS.md of its own. The prompt names the files to read.
+        cmd.args(["exec", "--json", "--ephemeral"]);
+        if !user_config {
+            cmd.arg("--ignore-user-config");
+        }
+        // The job's container is the sandbox, and Codex's own does not run inside gVisor.
+        // Nothing asks for approval: there is nobody to answer.
+        cmd.arg("--dangerously-bypass-approvals-and-sandbox")
+            // Like Claude's `--bare`: not the repo's AGENTS.md. The prompt names the files to read.
             .args(["-c", "project_doc_max_bytes=0"])
             .args(["--model", &self.model])
             .args([
@@ -255,9 +272,21 @@ mod tests {
         }
     }
 
+    fn args(user_config: bool) -> Vec<String> {
+        let cmd = resolver()
+            .command_with(Path::new("."), "p".into(), user_config)
+            .unwrap();
+        cmd.as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
     #[test]
     fn codex_calls_the_api_at_the_base_url_with_the_token() {
-        let cmd = resolver().command(Path::new("."), "p".into()).unwrap();
+        let cmd = resolver()
+            .command_with(Path::new("."), "p".into(), false)
+            .unwrap();
         let cmd = cmd.as_std();
         let env = cmd
             .get_envs()
@@ -285,18 +314,43 @@ mod tests {
     }
 
     #[test]
-    fn codex_reads_no_agents_md_of_its_own() {
+    fn codex_reads_no_agents_md_from_the_repo() {
         // The prompt says which instruction files to read, and from which commit: a review reads
         // the base's, so a PR's own AGENTS.md cannot steer it.
-        let cmd = resolver().command(Path::new("."), "p".into()).unwrap();
-        let args: Vec<String> = cmd
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        for user_config in [false, true] {
+            let args = args(user_config);
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_reads_the_users_config_only_when_told_to() {
+        assert!(args(false).iter().any(|a| a == "--ignore-user-config"));
+        // In the Kelos job image, where the config holds the Task's MCP servers. MergeLoop's own
+        // settings stay flags, which win over the config file.
+        let args = args(true);
+        assert!(
+            !args.iter().any(|a| a == "--ignore-user-config"),
+            "{args:?}"
+        );
+        for setting in [
+            "model_provider=\"mergeloop\"",
+            "model_providers.mergeloop.base_url=\"http://orchestrator/openai/v1\"",
+            "model_providers.mergeloop.env_key=\"MERGEPATROL_API_KEY\"",
+            "model_reasoning_effort=\"high\"",
+        ] {
+            assert!(
+                args.windows(2).any(|w| w[0] == "-c" && w[1] == setting),
+                "{setting} in {args:?}"
+            );
+        }
         assert!(
             args.windows(2)
-                .any(|w| w[0] == "-c" && w[1] == "project_doc_max_bytes=0"),
+                .any(|w| w[0] == "--model" && w[1] == "gpt-6.1-sol"),
             "{args:?}"
         );
     }

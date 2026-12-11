@@ -24,7 +24,7 @@ When the `mergeloop` MCP server is connected (an older connection may be named `
 Land a PR with the `mergeloop` command instead of the steps below. If it is not on the PATH, install it, for macOS or Linux:
 
 ```sh
-mkdir -p ~/.local/bin && gh release download cli-latest -R agent-labs-dev/mergeloop \
+mkdir -p ~/.local/bin && gh release download cli-latest -R ad-atomica/mergeloop \
   -p "mergeloop-$(uname -s)-$(uname -m).tar.gz" -O - | tar -xz -C ~/.local/bin
 ```
 
