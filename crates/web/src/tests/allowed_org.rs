@@ -30,6 +30,11 @@ async fn github_says(member: u16, body: &'static str) -> GitHub {
         {
             (member, body.into())
         }
+        // `ghp_admin` administers `o/r`.
+        ("GET", "/repos/o/r") if call.token == "ghp_admin" => (
+            200,
+            r#"{"permissions":{"push":true,"admin":true}}"#.into(),
+        ),
         // Any repo is there to read, as a public one is for a stranger.
         ("GET", "/repos/o/r") => (200, "{}".into()),
         ("GET", "/repos/o/r/installation") => (200, r#"{"id":1}"#.into()),
@@ -229,6 +234,41 @@ async fn a_strangers_github_token_is_refused(pool: PgPool) {
         with_token(&strangers, "ghp_ana").await,
         [StatusCode::FORBIDDEN; 2]
     );
+}
+
+/// Turns `o/r`'s queue on with `token`: the status and text, and whether the repo is on after.
+async fn turn_on(pool: PgPool, router: &Router, token: &str) -> (StatusCode, String, Option<bool>) {
+    let (store, _) = store_and_vault(pool).await;
+    let body = serde_json::json!({ "enabled": true });
+    let (status, text) = call_as(router, "PUT", "/api/w/1/repos/o/r", token, Some(body)).await;
+    let repo = RepoName::parse("o/r").unwrap();
+    let enabled = store
+        .repo_state(1, &repo)
+        .await
+        .unwrap()
+        .and_then(|s| s.enabled);
+    (status, text, enabled)
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_stranger_who_administers_a_repo_may_not_turn_it_on(pool: PgPool) {
+    let strangers = for_org("acme", pool.clone(), github(404).await).await;
+    let (status, text, enabled) = turn_on(pool, &strangers, "ghp_admin").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(text.contains("Only members"), "{text}");
+    assert_eq!(enabled, None);
+}
+
+#[sqlx::test(migrations = false)]
+async fn a_member_turns_a_repo_on_only_with_admin_access_to_it(pool: PgPool) {
+    let members = for_org("acme", pool.clone(), github(200).await).await;
+    let (status, text, enabled) = turn_on(pool.clone(), &members, "ghp_ana").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert_eq!(text, "You need admin access to o/r for this.");
+    assert_eq!(enabled, None);
+    let (status, text, enabled) = turn_on(pool, &members, "ghp_admin").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    assert_eq!(enabled, Some(true));
 }
 
 #[sqlx::test(migrations = false)]
