@@ -2311,6 +2311,63 @@ mod tests {
         assert_eq!(queued["needs"], "wait");
     }
 
+    /// A GitHub on which the signed-in user reads `o/new`, whose App installation is there once
+    /// `installed` is set; and how often the App asked whether it is, in any case.
+    async fn installed_when(
+        installed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (GitHub, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let counted = asked.clone();
+        let github = fake::github(move |call| match call.path.to_lowercase().as_str() {
+            "/repos/o/new" => (200, "{}".into()),
+            "/repos/o/new/installation" => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                match installed.load(Ordering::SeqCst) {
+                    true => (200, r#"{"id":1}"#.into()),
+                    false => (404, "{}".into()),
+                }
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+        (github, asked)
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_repo_the_app_was_just_installed_on_is_not_refused_meanwhile(pool: PgPool) {
+        use std::sync::atomic::Ordering;
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (github, _) = installed_when(installed.clone()).await;
+        let (router, cookie) = with_github(pool, github).await;
+        let installed_now = || async {
+            let res = v1_get(
+                &router,
+                "/api/v1/repos/o/new/pulls/1",
+                &[("cookie", &cookie)],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            json_of(res).await["mergeloop"]["installed"].clone()
+        };
+        assert_eq!(installed_now().await, false);
+        installed.store(true, Ordering::SeqCst);
+        assert_eq!(installed_now().await, true);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_repo_named_in_another_case_is_asked_of_github_once(pool: PgPool) {
+        use std::sync::atomic::Ordering;
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (github, asked) = installed_when(installed).await;
+        let (router, cookie) = with_github(pool, github).await;
+        for path in ["/api/v1/repos/o/new/pulls/1", "/api/v1/repos/O/New/pulls/1"] {
+            let res = v1_get(&router, path, &[("cookie", &cookie)]).await;
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
     #[sqlx::test(migrations = false)]
     async fn v1_says_whether_a_repo_uses_mergeloop(pool: PgPool) {
         let (router, store) = v1_router(pool).await;

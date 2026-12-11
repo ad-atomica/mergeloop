@@ -373,7 +373,7 @@ impl Caller {
     ) -> Result<u64, ApiError> {
         let id = self.repo(state, id, repo).await?;
         let token = self.github_token(state)?;
-        let key = (hash(&token), repo.clone());
+        let key = (hash(&token), repo_key(repo));
         // Only a yes is kept: one just made admin need not wait.
         let admin = match state.seen.admins.get(&key) {
             Some(admin) => admin,
@@ -425,7 +425,7 @@ impl Caller {
             .await?
             .ok_or_else(|| ApiError::Status(StatusCode::CONFLICT, "No GitHub App yet.".into()))?;
         let token = self.github_token(state)?;
-        let key = (hash(&token), repo.clone());
+        let key = (hash(&token), repo_key(repo));
         if state.seen.reads.get(&key).is_none() {
             match state
                 .github
@@ -594,7 +594,7 @@ async fn token_works(state: &AppState, token: &str) -> Result<bool, ApiError> {
 /// Whether GitHub says `token`'s user may push to `repo`, as it said within `SEEN_FOR`.
 /// `Revoked` when GitHub does not take the token.
 async fn may_push(state: &AppState, token: &str, repo: &RepoName) -> anyhow::Result<bool> {
-    let key = (hash(token), repo.clone());
+    let key = (hash(token), repo_key(repo));
     if state.seen.writers.get(&key).is_some() {
         return Ok(true);
     }
@@ -627,13 +627,25 @@ async fn installation_of(
     creds: &AppCredentials,
     repo: &RepoName,
 ) -> Result<Option<u64>, ApiError> {
-    if let Some(id) = state.seen.installations.get(repo) {
+    let key = repo_key(repo);
+    if let Some(id) = state.seen.installations.get(&key) {
         return Ok(id);
     }
     let app = state.github.app(creds)?;
     let id = app.installation_for(repo).await?.map(|gh| gh.id);
-    state.seen.installations.put(repo.clone(), id);
+    // Only an installation is kept: a repo the App was just installed on need not wait.
+    if id.is_some() {
+        state.seen.installations.put(key, id);
+    }
     Ok(id)
+}
+
+/// `repo` as `Seen` keys it: GitHub's names ignore case, so `O/R` and `o/r` are one entry.
+fn repo_key(repo: &RepoName) -> RepoName {
+    RepoName {
+        owner: repo.owner.to_lowercase(),
+        name: repo.name.to_lowercase(),
+    }
 }
 
 /// How long what GitHub said of a token holds. A token revoked meanwhile still reads the queue
@@ -650,7 +662,8 @@ pub(crate) struct Seen {
     reads: Recent<(String, RepoName), ()>,
     /// The repos of each installation that each signed-in user's token can read.
     repos: Recent<(String, u64), Readable>,
-    /// The App's installation on each repo, or none.
+    /// The App's installation on each repo. `installation_of` keeps only an installation; a test
+    /// seeds `None` to keep a repo off GitHub.
     installations: Recent<RepoName, Option<u64>>,
     /// Whether each token's user administers a repo.
     admins: Recent<(String, RepoName), bool>,
@@ -668,8 +681,8 @@ impl Seen {
     /// As if GitHub had said `token` works and reads `repo`, which has `installation`.
     pub(crate) fn assume(&self, token: &str, repo: &RepoName, installation: Option<u64>) {
         self.tokens.put(hash(token), ());
-        self.reads.put((hash(token), repo.clone()), ());
-        self.installations.put(repo.clone(), installation);
+        self.reads.put((hash(token), repo_key(repo)), ());
+        self.installations.put(repo_key(repo), installation);
     }
 
     /// As if GitHub had said that `token`'s user reads `repos` of installation `id`, and no other.
@@ -680,7 +693,7 @@ impl Seen {
 
     /// As if GitHub had said whether `token`'s user administers `repo`.
     pub(crate) fn assume_admin(&self, token: &str, repo: &RepoName, admin: bool) {
-        self.admins.put((hash(token), repo.clone()), admin);
+        self.admins.put((hash(token), repo_key(repo)), admin);
     }
 }
 
