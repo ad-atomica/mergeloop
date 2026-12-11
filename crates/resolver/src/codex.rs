@@ -110,6 +110,9 @@ pub(crate) struct Run {
     last_message: String,
     completed: bool,
     failed: Option<String>,
+    /// The agent started or finished an item: it has worked, and may have changed the checkout,
+    /// so a later refusal is a run that failed after real work and still counts.
+    worked: bool,
     /// From the turn's end, so `None` for a run that broke before it.
     usage: Option<Usage>,
 }
@@ -134,18 +137,44 @@ fn usage(u: &Value) -> Option<Usage> {
     })
 }
 
+/// How the turn's error starts when the provider refused it, as Codex 0.172.0 prints it: the key,
+/// the plan or the region (401, 402, 403); the quota; a rate limit, as a status Codex retried
+/// until it gave up or inside the stream; a ChatGPT plan's usage limit; an outage (a 500, which
+/// Codex reads as high demand, and 502, 503, 504, 529). Any other error, a bad request above all,
+/// is the run's own failure.
+const REFUSED: [&str; 12] = [
+    "unexpected status 401 ",
+    "unexpected status 402 ",
+    "unexpected status 403 ",
+    "unexpected status 502 ",
+    "unexpected status 503 ",
+    "unexpected status 504 ",
+    "unexpected status 529 ",
+    "Quota exceeded.",
+    "exceeded retry limit, last status: 429 ",
+    "rate limit exceeded: ",
+    "You\u{2019}ve hit your usage limit.",
+    "We\u{2019}re currently experiencing high demand",
+];
+
+/// Not the agent acting: its thinking, its plan, and Codex's own warnings.
+fn acting(kind: Option<&str>) -> bool {
+    !matches!(kind, Some("reasoning" | "error" | "todo_list"))
+}
+
 impl Run {
     pub(crate) fn on(&mut self, event: &Value, max_turns: u32) -> Result<()> {
         match event["type"].as_str() {
+            Some("item.started") => self.worked |= acting(event["item"]["type"].as_str()),
             Some("item.completed") => {
                 let item = &event["item"];
-                match item["type"].as_str() {
-                    // Not the agent acting: its thinking, and Codex's own warnings.
-                    Some("reasoning" | "error" | "todo_list") | None => return Ok(()),
-                    Some("agent_message") => {
-                        self.last_message = item["text"].as_str().unwrap_or_default().to_owned();
-                    }
-                    Some(_) => {}
+                let kind = item["type"].as_str();
+                if kind.is_none() || !acting(kind) {
+                    return Ok(());
+                }
+                self.worked = true;
+                if kind == Some("agent_message") {
+                    self.last_message = item["text"].as_str().unwrap_or_default().to_owned();
                 }
                 self.turns += 1;
                 if self.turns > max_turns {
@@ -188,7 +217,11 @@ impl Run {
             Ended::Exited(status, stderr) => (status, stderr),
         };
         if let Some(why) = &self.failed {
-            return Outcome::Failed(format!("codex: {why}"));
+            let refused = !self.worked && REFUSED.iter().any(|r| why.starts_with(r));
+            return match refused {
+                true => Outcome::Unavailable(format!("codex: {why}")),
+                false => Outcome::Failed(format!("codex: {why}")),
+            };
         }
         if !self.completed {
             return Outcome::Failed(format!(
@@ -425,17 +458,99 @@ mod tests {
         );
     }
 
+    fn turn_failed(message: &str) -> Value {
+        json!({ "type": "turn.failed", "error": { "message": message } })
+    }
+
+    /// What Codex 0.172.0 printed when the provider refused the turn, from upstream's recordings
+    /// against a fake Responses API (`packages/job/test/fixtures/agent/codex-*.jsonl`).
+    const REFUSALS: [&str; 12] = [
+        "unexpected status 401 Unauthorized: Incorrect API key provided., url: http://127.0.0.1:PORT/v1/responses",
+        "unexpected status 402 Payment Required: Payment required., url: http://127.0.0.1:PORT/v1/responses",
+        "unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses",
+        "Quota exceeded. Check your plan and billing details.",
+        "exceeded retry limit, last status: 429 Too Many Requests",
+        "rate limit exceeded: Rate limit exceeded.",
+        "You\u{2019}ve hit your usage limit. Try again later.",
+        // An outage: a 500 prints this too.
+        "We\u{2019}re currently experiencing high demand, which may cause temporary errors.",
+        "unexpected status 502 Bad Gateway: Bad gateway., url: http://127.0.0.1:PORT/v1/responses",
+        "unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses",
+        "unexpected status 504 Gateway Timeout: Gateway timeout., url: http://127.0.0.1:PORT/v1/responses",
+        "unexpected status 529 <unknown status code>: Overloaded., url: http://127.0.0.1:PORT/v1/responses",
+    ];
+
+    fn outcome_of(events: &[Value]) -> Outcome {
+        let mut run = Run::default();
+        for e in events {
+            run.on(e, 10).unwrap();
+        }
+        run.end(ok(""), Some("gpt-6.1-sol")).outcome
+    }
+
+    #[test]
+    fn a_turn_the_provider_refused_is_unavailable_not_failed() {
+        for message in REFUSALS {
+            assert_eq!(
+                outcome_of(&[turn_failed(message)]),
+                Outcome::Unavailable(format!("codex: {message}")),
+            );
+        }
+    }
+
+    #[test]
+    fn a_turn_that_failed_for_any_other_reason_fails() {
+        for message in [
+            "unexpected status 404 Not Found: Not found., url: http://127.0.0.1:PORT/v1/responses",
+            r#"{"error":{"message":"Invalid 'input': too long.","type":"invalid_request_error","code":"invalid_request"}}"#,
+            "stream disconnected before completion: An error occurred.",
+        ] {
+            assert_eq!(
+                outcome_of(&[turn_failed(message)]),
+                Outcome::Failed(format!("codex: {message}")),
+            );
+        }
+    }
+
+    #[test]
+    fn a_refusal_after_the_agent_started_work_fails() {
+        let refused = turn_failed(REFUSALS[9]);
+        let started = |kind: Option<&str>| json!({ "type": "item.started", "item": { "type": kind, "status": "in_progress" } });
+        // A command still running when the turn failed may have changed the checkout.
+        for kind in [
+            Some("command_execution"),
+            Some("file_change"),
+            Some("mcp_tool_call"),
+            Some("web_search"),
+            Some("something_new"),
+            None,
+        ] {
+            let outcome = outcome_of(&[started(kind), refused.clone()]);
+            assert!(
+                matches!(outcome, Outcome::Failed(_)),
+                "{kind:?}: {outcome:?}"
+            );
+        }
+        let done = outcome_of(&[item("agent_message", "Looking."), refused.clone()]);
+        assert!(matches!(done, Outcome::Failed(_)), "{done:?}");
+        // Its thinking, its plan and Codex's own warnings are not work.
+        for kind in ["reasoning", "todo_list", "error"] {
+            let outcome = outcome_of(&[started(Some(kind)), item(kind, ""), refused.clone()]);
+            assert!(
+                matches!(outcome, Outcome::Unavailable(_)),
+                "{kind}: {outcome:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_failed_or_unfinished_turn_fails_the_run() {
         let mut run = Run::default();
-        run.on(
-            &json!({ "type": "turn.failed", "error": { "message": "401 Unauthorized" } }),
-            10,
-        )
-        .unwrap();
+        let request = r#"{"error":{"message":"Invalid 'input': too long.","type":"invalid_request_error","code":"invalid_request"}}"#;
+        run.on(&turn_failed(request), 10).unwrap();
         assert_eq!(
             run.end(ok(""), Some("gpt-6.1-sol")).outcome,
-            Outcome::Failed("codex: 401 Unauthorized".into())
+            Outcome::Failed(format!("codex: {request}"))
         );
 
         let unfinished = Run::default().end(ok("boom"), Some("gpt-6.1-sol"));
