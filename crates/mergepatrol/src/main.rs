@@ -9,11 +9,13 @@ mod redeliver;
 mod review;
 mod slots;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use axum::Router;
 use mergepatrol_analytics::Analytics;
 use mergepatrol_billing::Billing;
 use mergepatrol_executor::proxy::{ApiProxy, Upstreams};
@@ -217,14 +219,13 @@ async fn orchestrator() -> Result<()> {
     let (stop, stopped) = tokio::sync::watch::channel(false);
     let queues = tokio::spawn(queue::lead(ctx.clone(), pg, stopped));
 
-    let mut app = mergepatrol_web::router(store, builds, vault, web);
+    let dashboard = mergepatrol_web::router(store, builds, vault, web);
     let jobs = proxy.router().merge(mailbox.router());
-    if let Some(proxy_bind) = ctx.config.job_proxy_bind {
+    let (app, jobs) = split(dashboard, jobs, ctx.config.job_proxy_bind);
+    if let Some((proxy_bind, jobs)) = jobs {
         let listener = tokio::net::TcpListener::bind(proxy_bind).await?;
         tracing::info!(bind = %proxy_bind, "model API proxy and links for jobs");
         tokio::spawn(axum::serve(listener, jobs).into_future());
-    } else {
-        app = app.merge(jobs);
     }
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "dashboard");
@@ -239,6 +240,20 @@ async fn orchestrator() -> Result<()> {
         })
         .await?;
     Ok(())
+}
+
+/// What the dashboard's listener serves, and what the jobs' own does, when they have one at
+/// `jobs_bind`. Only there then: the dashboard's may be public, and a job's token spends the
+/// model key.
+fn split(
+    dashboard: Router,
+    jobs: Router,
+    jobs_bind: Option<SocketAddr>,
+) -> (Router, Option<(SocketAddr, Router)>) {
+    match jobs_bind {
+        Some(bind) => (dashboard, Some((bind, jobs))),
+        None => (dashboard.merge(jobs), None),
+    }
 }
 
 /// Resolves on SIGTERM, which a deploy sends, or on Ctrl-C. As PID 1 in a container, the
@@ -258,5 +273,40 @@ async fn stopping() {
     tokio::select! {
         _ = term => {}
         _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::routing::get;
+
+    use super::*;
+
+    /// The status of `GET path` at a server of `app`.
+    async fn status(app: &Router, path: &str) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{path}", listener.local_addr().unwrap());
+        tokio::spawn(axum::serve(listener, app.clone()).into_future());
+        reqwest::get(url).await.unwrap().status().as_u16()
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_serves_job_routes_only_without_a_listener_for_them() {
+        let route = |path| Router::new().route(path, get(|| async {}));
+        let routers = || (route("/dashboard"), route("/job"));
+
+        let (dashboard, jobs) = routers();
+        let bind = "127.0.0.1:8081".parse().unwrap();
+        let (app, own) = split(dashboard, jobs, Some(bind));
+        let (at, own) = own.unwrap();
+        assert_eq!(at, bind);
+        assert_eq!(status(&app, "/dashboard").await, 200);
+        assert_eq!(status(&app, "/job").await, 404);
+        assert_eq!(status(&own, "/job").await, 200);
+
+        let (dashboard, jobs) = routers();
+        let (app, own) = split(dashboard, jobs, None);
+        assert_eq!(status(&app, "/job").await, 200);
+        assert!(own.is_none());
     }
 }

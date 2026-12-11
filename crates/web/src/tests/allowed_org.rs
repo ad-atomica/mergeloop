@@ -5,6 +5,10 @@ use super::*;
 /// GitHub, where every sign-in and token is ana's. `member` is its answer to whether ana, or ada,
 /// whose sessions are old, is in the organization `acme`.
 async fn github(member: u16) -> GitHub {
+    github_says(member, r#"{"state":"active"}"#).await
+}
+
+async fn github_says(member: u16, body: &'static str) -> GitHub {
     fake::github(move |call| match (call.method, call.path) {
         ("POST", "/login/oauth/access_token") => {
             (200, r#"{"access_token":"ghu_ana","token_type":"bearer"}"#.into())
@@ -21,10 +25,10 @@ async fn github(member: u16) -> GitHub {
             r#"{"installations":[{"id":1,"account":{"login":"acme","type":"Organization","avatar_url":""}}]}"#.into(),
         ),
         ("GET", "/orgs/acme/installation") => (200, r#"{"id":1}"#.into()),
-        ("GET", "/orgs/acme/members/Ana" | "/orgs/acme/members/ada")
+        ("GET", "/orgs/acme/memberships/Ana" | "/orgs/acme/memberships/ada")
             if call.token == fake::INSTALLATION_TOKEN =>
         {
-            (member, String::new())
+            (member, body.into())
         }
         // Any repo is there to read, as a public one is for a stranger.
         ("GET", "/repos/o/r") => (200, "{}".into()),
@@ -69,7 +73,7 @@ fn mcp_start() -> String {
 
 #[sqlx::test(migrations = false)]
 async fn a_member_signs_in(pool: PgPool) {
-    let router = for_org("acme", pool, github(204).await).await;
+    let router = for_org("acme", pool, github(200).await).await;
     let (end, session) = sign_in_at(&router, "/auth/login").await;
     assert_eq!(end, "/");
     let settings = get(&router, "/api/w/1/settings", session.as_deref()).await;
@@ -92,6 +96,13 @@ async fn anyone_else_is_refused(pool: PgPool) {
     assert_eq!(session, None);
 }
 
+#[sqlx::test(migrations = false)]
+async fn someone_invited_is_not_a_member_yet(pool: PgPool) {
+    let invited = github_says(200, r#"{"state":"pending"}"#).await;
+    let router = for_org("acme", pool, invited).await;
+    assert_sign_in_fails(&router, "Only%20members").await;
+}
+
 /// A sign-in at `router` fails, and says `why`.
 async fn assert_sign_in_fails(router: &Router, why: &str) {
     let (end, session) = sign_in_at(router, "/auth/login").await;
@@ -107,7 +118,7 @@ async fn nobody_signs_in_to_an_app_that_may_not_read_members(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn nobody_signs_in_to_an_app_not_installed_on_the_org(pool: PgPool) {
-    let router = for_org("elsewhere", pool, github(204).await).await;
+    let router = for_org("elsewhere", pool, github(200).await).await;
     assert_sign_in_fails(&router, "not%20installed%20on%20elsewhere").await;
 }
 
@@ -156,12 +167,12 @@ async fn a_session_waits_for_an_app_that_may_not_read_members(pool: PgPool) {
 
 #[sqlx::test(migrations = false)]
 async fn a_session_waits_for_an_app_not_installed_on_the_org(pool: PgPool) {
-    assert_session_waits("elsewhere", 204, pool).await;
+    assert_session_waits("elsewhere", 200, pool).await;
 }
 
 #[sqlx::test(migrations = false)]
 async fn a_members_session_goes_on(pool: PgPool) {
-    let router = for_org("acme", pool.clone(), github(204).await).await;
+    let router = for_org("acme", pool.clone(), github(200).await).await;
     let (store, vault) = store_and_vault(pool).await;
     let token = UserToken {
         expires_at: None,
@@ -196,7 +207,7 @@ async fn with_token(router: &Router, token: &str) -> [StatusCode; 2] {
 
 #[sqlx::test(migrations = false)]
 async fn a_github_token_must_be_a_members(pool: PgPool) {
-    let members = for_org("acme", pool, github(204).await).await;
+    let members = for_org("acme", pool, github(200).await).await;
     assert_eq!(with_token(&members, "ghp_ana").await, [StatusCode::OK; 2]);
     assert_eq!(
         with_token(&members, "ghs_ci").await,

@@ -305,9 +305,10 @@ fn signed_in(session: Session, token_hash: String) -> Option<SignedIn> {
     }
 }
 
-/// Who calls the API: a signed-in user, or anyone with a GitHub token, as a CI job or a coding
-/// agent calls. MergeLoop cannot tell which installations a GitHub token reaches: it reaches
-/// only the repos GitHub lets it read, and calls across a workspace need a sign-in.
+/// Who calls the API: a signed-in user, or anyone with a GitHub token (any member, with
+/// `AppState::allowed_org`), as a CI job or a coding agent calls. MergeLoop cannot tell which
+/// installations a GitHub token reaches: it reaches only the repos GitHub lets it read, and calls
+/// across a workspace need a sign-in.
 pub(crate) enum Caller {
     User(SignedIn),
     Token(String),
