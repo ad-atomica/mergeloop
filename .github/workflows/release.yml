@@ -1,5 +1,5 @@
 # Publishes both images to GitHub's container registry for each release tag, so a self-hoster
-# can pull them instead of building from source. deploy.yml builds its own for GCP.
+# can pull them instead of building from source.
 name: release
 
 on:

@@ -165,5 +165,4 @@ EOF
 done
 cat <<EOF
 Then open $PUBLIC_URL, install the App, and sign in.
-After this, every push to main of $REPO deploys (.github/workflows/deploy.yml).
 EOF
