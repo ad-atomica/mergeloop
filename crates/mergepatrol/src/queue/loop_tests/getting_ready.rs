@@ -572,7 +572,8 @@ fn answer(gh: &Fake, origin: &Path, method: &str, path: &str, body: &str) -> (u1
             let name = format!("refs/{}", rest.strip_prefix("git/refs/").unwrap());
             let branch = name.strip_prefix("refs/heads/").unwrap();
             if gh.with_mut(|s| s.branches.remove(branch)).is_none() {
-                return (422, "{}".into());
+                // As GitHub answers a delete of a ref that is not there.
+                return (422, r#"{"message":"Reference does not exist"}"#.into());
             }
             git(origin, &["update-ref", "-d", &name]);
             (204, String::new())

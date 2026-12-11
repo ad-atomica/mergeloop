@@ -348,6 +348,16 @@ pub struct TreeEntry {
     pub sha: Option<String>,
 }
 
+/// Whether a delete's answer says the ref is not there: a 404, or a 422 that says it does not
+/// exist. Any other 422, such as a ruleset's or a branch protection's refusal, is a failure.
+fn ref_gone(res: &crate::app::Response) -> bool {
+    res.status == StatusCode::NOT_FOUND
+        || (res.status == StatusCode::UNPROCESSABLE_ENTITY
+            && res.body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("does not exist")))
+}
+
 /// Whether GitHub gave up on a request for taking too long, which it answers as a 422 that
 /// suggests a smaller one.
 fn timed_out(res: &crate::app::Response) -> bool {
@@ -965,10 +975,7 @@ impl Installation {
                 None,
             )
             .await?;
-        if !res.status.is_success()
-            && res.status != StatusCode::NOT_FOUND
-            && res.status != StatusCode::UNPROCESSABLE_ENTITY
-        {
+        if !res.status.is_success() && !ref_gone(&res) {
             anyhow::bail!("delete ref {name}: {} {}", res.status, res.body);
         }
         Ok(())
@@ -1119,11 +1126,7 @@ impl Installation {
                 None,
             )
             .await?;
-        // 422: the ref does not exist.
-        if !res.status.is_success()
-            && res.status != StatusCode::NOT_FOUND
-            && res.status != StatusCode::UNPROCESSABLE_ENTITY
-        {
+        if !res.status.is_success() && !ref_gone(&res) {
             anyhow::bail!("delete branch {branch}: {} {}", res.status, res.body);
         }
         Ok(())
@@ -2465,6 +2468,27 @@ mod tests {
                 "PUT /repos/o/r/pulls/7/reviews/1/dismissals HTTP/1.1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_delete_github_refuses_fails_and_one_of_a_ref_gone_does_not() {
+        let gone = r#"{"message":"Reference does not exist","status":"422"}"#;
+        let ruleset = r#"{"message":"Repository rule violations found\n\nCannot delete this branch\n\n","status":"422"}"#;
+        let (gh, _) = fake::serve(vec![
+            (422, "", gone),
+            (422, "", gone),
+            (404, "", "{}"),
+            (422, "", ruleset),
+            (422, "", ruleset),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        gh.delete_branch(&repo, "b").await.unwrap();
+        gh.delete_ref(&repo, "refs/heads/b").await.unwrap();
+        gh.delete_branch(&repo, "b").await.unwrap();
+        let refused = gh.delete_branch(&repo, "b").await.unwrap_err();
+        assert!(refused.to_string().contains("Cannot delete"), "{refused}");
+        assert!(gh.delete_ref(&repo, "refs/heads/b").await.is_err());
     }
 
     #[tokio::test]
