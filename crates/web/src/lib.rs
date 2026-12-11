@@ -138,7 +138,32 @@ fn state(
 }
 
 fn serve(state: AppState) -> Router {
-    routes::router().fallback(ui::serve).with_state(state)
+    routes::router()
+        .fallback(ui::serve)
+        .layer(axum::middleware::from_fn(no_store))
+        .with_state(state)
+}
+
+/// Where every answer is someone's own: their session, workspace, sign-in or setup.
+const PRIVATE: [&str; 5] = [
+    "/api/session",
+    "/api/w/",
+    "/api/setup/",
+    "/auth/",
+    "/setup/",
+];
+
+/// `Cache-Control: no-store` on every answer under `PRIVATE`, whichever route or refusal gave it.
+async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let private = PRIVATE.iter().any(|p| req.uri().path().starts_with(p));
+    let mut res = next.run(req).await;
+    if private {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    res
 }
 
 enum ApiError {
@@ -470,6 +495,31 @@ mod tests {
         // Without the browser's cookie, refused.
         let (back, _) = redirect(&send(&after, callback(None)).await);
         assert!(back.contains("another%20browser"), "{back}");
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn nothing_private_is_kept_by_a_cache(pool: PgPool) {
+        let (router, cookie) = signed_in(pool).await;
+        let get = |path: &str, cookie: Option<&str>| {
+            let mut req = Request::get(path);
+            if let Some(c) = cookie {
+                req = req.header("cookie", c);
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        // Answered, refused, and asked of no route: each is someone's own.
+        for (path, cookie) in [
+            ("/api/session", Some(cookie.as_str())),
+            ("/api/w/1/repos", Some(cookie.as_str())),
+            ("/api/w/1/repos", None),
+            ("/auth/logout", None),
+            ("/setup/nothing-here", None),
+        ] {
+            let res = send(&router, get(path, cookie)).await;
+            assert_eq!(res.headers()["cache-control"], "no-store", "{path}");
+        }
+        let health = send(&router, get("/api/health", None)).await;
+        assert!(health.headers().get("cache-control").is_none());
     }
 
     #[sqlx::test(migrations = false)]
