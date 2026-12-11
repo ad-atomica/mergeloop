@@ -36,6 +36,8 @@ pub(crate) async fn receive(
         .app_credentials()
         .await?
         .and_then(|app| app.webhook_secret)
+        // An HMAC under the empty key is one anybody can make: an empty secret is none.
+        .filter(|secret| !secret.is_empty())
     else {
         return Err(ApiError::Status(
             StatusCode::NOT_FOUND,
@@ -395,8 +397,9 @@ fn signed(secret: &str, body: &[u8], signature: &str) -> bool {
     mac.verify_slice(&expected).is_ok()
 }
 
+/// Hex digits only: `u8::from_str_radix` alone also takes a sign, `+a` as `0a`.
 fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
     (0..s.len())
@@ -423,6 +426,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_signature_is_read_as_hex_digits_only() {
+        assert_eq!(decode_hex("0aFf"), Ok(vec![0x0a, 0xff]));
+        // `u8::from_str_radix` reads `+a` as `0a`: the same HMAC, written another way.
+        assert_eq!(decode_hex("+a"), Err(()));
+        assert_eq!(decode_hex("-a"), Err(()));
+    }
 
     #[test]
     fn a_label_on_an_open_pr_is_heard() {

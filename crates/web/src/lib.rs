@@ -1916,6 +1916,19 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn an_empty_webhook_secret_is_none(pool: PgPool) {
+        // An HMAC under the empty key is one anybody can make.
+        let woken = Arc::new(Woken::default());
+        let (router, _) = with_app(pool, Some(app(Some(""))), woken.clone()).await;
+        let signature = webhook::sign("", DELIVERY.as_bytes());
+        assert_eq!(
+            deliver(&router, DELIVERY, &signature).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(woken.0.lock().is_empty());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn a_workspace_signs_in_to_chatgpt(pool: PgPool) {
         let issuer = mergepatrol_resolver::testing::issuer().await;
         let config = WebConfig {
