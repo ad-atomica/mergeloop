@@ -374,7 +374,6 @@ impl Caller {
         let id = self.repo(state, id, repo).await?;
         let token = self.github_token(state)?;
         let key = (hash(&token), repo_key(repo));
-        // Only a yes is kept: one just made admin need not wait.
         let admin = match state.seen.admins.get(&key) {
             Some(admin) => admin,
             None => match state
@@ -383,7 +382,14 @@ impl Caller {
                 .can_admin(&repo.to_string())
                 .await
             {
-                Ok(admin) => admin,
+                // Only a yes is kept, and only as GitHub said it: one just made admin need not
+                // wait, and a hit renews nothing, so a demoted admin loses admin in `SEEN_FOR`.
+                Ok(admin) => {
+                    if admin {
+                        state.seen.admins.put(key, true);
+                    }
+                    admin
+                }
                 Err(e) if e.is::<Revoked>() => return Err(self.revoked()),
                 Err(e) => return Err(e.into()),
             },
@@ -394,7 +400,6 @@ impl Caller {
                 format!("You need admin access to {repo} for this."),
             ));
         }
-        state.seen.admins.put(key, true);
         Ok(id)
     }
 
@@ -695,6 +700,18 @@ impl Seen {
     /// As if GitHub had said whether `token`'s user administers `repo`.
     pub(crate) fn assume_admin(&self, token: &str, repo: &RepoName, admin: bool) {
         self.admins.put((hash(token), repo_key(repo)), admin);
+    }
+
+    /// Whether `token`'s user administers `repo`, as GitHub said within `SEEN_FOR`.
+    pub(crate) fn admin(&self, token: &str, repo: &RepoName) -> Option<bool> {
+        self.admins.get(&(hash(token), repo_key(repo)))
+    }
+
+    /// As if GitHub had said whether `token`'s user administers `repo` `by` earlier.
+    pub(crate) fn age_admin(&self, token: &str, repo: &RepoName, by: Duration) {
+        if let Some((at, _)) = self.admins.0.lock().get_mut(&(hash(token), repo_key(repo))) {
+            *at -= by;
+        }
     }
 }
 

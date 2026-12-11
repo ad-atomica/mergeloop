@@ -2046,6 +2046,12 @@ mod tests {
     /// said that token, and `ghp_y`, read `o/r` (installation 1) and `o/off` (no installation),
     /// and that `ghp_y`'s user administers `o/r`. `ghp_z` reads `o/r` too, without admin.
     async fn v1_router(pool: PgPool) -> (Router, Arc<dyn Store>) {
+        let (state, store) = v1_state(pool).await;
+        (serve(state), store)
+    }
+
+    /// The state `v1_router` serves.
+    async fn v1_state(pool: PgPool) -> (AppState, Arc<dyn Store>) {
         let pg = Arc::new(PgStore::migrate(pool).await.unwrap());
         let store: Arc<dyn Store> = pg.clone();
         let vault = Vault::new(store.clone(), KEY).unwrap();
@@ -2068,7 +2074,7 @@ mod tests {
         state.seen.assume_admin("ghp_y", &r, true);
         state.seen.assume("ghp_z", &r, Some(1));
         state.seen.assume_admin("ghp_z", &r, false);
-        (serve(state), store)
+        (state, store)
     }
 
     async fn v1_get(router: &Router, path: &str, headers: &[(&str, &str)]) -> Response {
@@ -2520,6 +2526,27 @@ mod tests {
             v1_get(&router, bad, &[BEARER]).await.status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn an_admins_yes_lasts_from_when_github_said_it_not_from_its_last_use(pool: PgPool) {
+        // A demoted admin loses admin once GitHub's yes is `SEEN_FOR` old, however often they
+        // call meanwhile.
+        let (state, _) = v1_state(pool).await;
+        let seen = state.seen.clone();
+        let router = serve(state);
+        let repo = RepoName::parse("o/r").unwrap();
+        let secs = std::time::Duration::from_secs;
+        // `SEEN_FOR`, less a second.
+        seen.age_admin("ghp_y", &repo, secs(299));
+        let req = Request::put("/api/w/1/repos/o/r")
+            .header("authorization", "Bearer ghp_y")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"enabled":true}"#))
+            .unwrap();
+        assert_eq!(send(&router, req).await.status(), StatusCode::NO_CONTENT);
+        seen.age_admin("ghp_y", &repo, secs(2));
+        assert_eq!(seen.admin("ghp_y", &repo), None);
     }
 
     #[sqlx::test(migrations = false)]
