@@ -198,10 +198,15 @@ async fn orchestrator() -> Result<()> {
         config,
     });
 
+    match &ctx.config.allowed_org {
+        Some(org) => tracing::info!(%org, "only members of this GitHub organization can sign in"),
+        None => tracing::info!("anyone with a GitHub account can sign in"),
+    }
     let web = WebConfig {
         hosted_app,
         public_url: ctx.config.public_url.clone(),
         setup_token,
+        allowed_org: ctx.config.allowed_org.clone(),
         wake: ctx.clone(),
         repo_defaults: ctx.config.repo_defaults.clone(),
         analytics,

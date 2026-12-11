@@ -53,6 +53,8 @@ pub struct WebConfig {
     pub public_url: String,
     /// Unlocks the first-run setup. `None` once the GitHub App exists.
     pub setup_token: Option<String>,
+    /// The GitHub organization whose members alone can use MergeLoop. `None`: any GitHub user.
+    pub allowed_org: Option<String>,
     /// Webhooks wake the queue of the repo they name.
     pub wake: Arc<dyn Wake>,
     /// The settings of a repo whose config file leaves them out.
@@ -76,6 +78,7 @@ struct AppState {
     public_url: Arc<str>,
     hosted_app: Option<Arc<AppCredentials>>,
     setup_token: Arc<Mutex<Option<String>>>,
+    allowed_org: Option<Arc<str>>,
     wake: Arc<dyn Wake>,
     repo_defaults: Arc<RepoSettings>,
     analytics: Analytics,
@@ -128,6 +131,7 @@ fn state(
         public_url: config.public_url.trim_end_matches('/').into(),
         hosted_app: config.hosted_app.map(Arc::new),
         setup_token: Arc::new(Mutex::new(config.setup_token)),
+        allowed_org: config.allowed_org.map(Into::into),
         wake: config.wake,
         repo_defaults: Arc::new(config.repo_defaults),
         analytics: config.analytics,
@@ -256,6 +260,7 @@ mod tests {
     use sqlx::PgPool;
     use tower::ServiceExt;
 
+    mod allowed_org;
     mod build_lane;
     mod consent;
 
@@ -368,6 +373,7 @@ mod tests {
             hosted_app,
             public_url: "http://localhost:8080".into(),
             setup_token: None,
+            allowed_org: None,
             wake,
             repo_defaults: RepoSettings {
                 label: mergepatrol_core::DEFAULT_LABEL.into(),

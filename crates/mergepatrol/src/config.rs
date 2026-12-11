@@ -17,6 +17,8 @@ pub struct Config {
     pub hosted_app: Option<HostedApp>,
     /// Where users reach the dashboard. GitHub redirects back here during setup and sign-in.
     pub public_url: String,
+    /// The GitHub organization whose members alone can use MergeLoop. `None`: any GitHub user.
+    pub allowed_org: Option<String>,
     /// The settings of a repo whose config file leaves them out.
     pub repo_defaults: RepoSettings,
     pub data_dir: PathBuf,
@@ -121,6 +123,8 @@ impl Config {
             openai_upstream: openai_upstream(var("MERGEPATROL_OPENAI_UPSTREAM"))
                 .context("MERGEPATROL_OPENAI_UPSTREAM")?,
             public_url,
+            allowed_org: allowed_org(var("MERGEPATROL_ALLOWED_ORG"))
+                .context("MERGEPATROL_ALLOWED_ORG")?,
             repo_defaults,
             data_dir: opt("MERGEPATROL_DATA_DIR", "./data").into(),
             poll: Duration::from_secs(opt("MERGEPATROL_POLL_SECS", "60").parse()?),
@@ -243,6 +247,18 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
 }
 
+/// A GitHub organization's name. It goes in the paths of GitHub's API.
+fn allowed_org(value: Option<String>) -> Result<Option<String>> {
+    let Some(org) = value else {
+        return Ok(None);
+    };
+    let org = org.trim();
+    if org.is_empty() || !org.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        bail!("{org:?} is not the name of a GitHub organization");
+    }
+    Ok(Some(org.to_owned()))
+}
+
 /// Empty is unset: compose's `${X:-}` passes an empty variable.
 fn var(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
@@ -259,6 +275,17 @@ fn opt(name: &str, default: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_allowed_org_is_one_name() {
+        let parse = |v: &str| allowed_org(Some(v.into()));
+        assert_eq!(allowed_org(None).unwrap(), None);
+        assert_eq!(parse(" ad-acme ").unwrap().as_deref(), Some("ad-acme"));
+        // A value that names no organization stops the start, rather than let everyone in.
+        for bad in [" ", "acme,other", "acme/..", "https://github.com/acme"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_openai_upstream_is_a_root_without_v1() {
