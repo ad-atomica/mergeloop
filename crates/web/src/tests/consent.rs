@@ -111,6 +111,7 @@ impl SignIn {
         let req = Request::post("/oauth/consent")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("cookie", cookies)
+            .header("origin", DASHBOARD)
             .body(Body::from(format!("request={request}&decision={decision}")))
             .unwrap();
         send(&self.router, req).await

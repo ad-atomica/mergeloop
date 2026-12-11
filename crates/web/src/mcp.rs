@@ -14,7 +14,7 @@ use mergepatrol_core::RepoName;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-use crate::auth::{Caller, bearer_caller, percent_encode};
+use crate::auth::{Caller, bearer, bearer_caller, percent_encode};
 use crate::routes::{self, Route, Tool, Ty};
 use crate::{ApiError, AppState, Refusal};
 
@@ -75,16 +75,6 @@ fn unauthorized(app: &AppState) -> Response {
         "Sign in, or pass a GitHub token: `Authorization: Bearer <token>`.",
     )
         .into_response()
-}
-
-fn bearer(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty())
 }
 
 fn initialize(params: &Value) -> Value {

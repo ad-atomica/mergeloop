@@ -1409,15 +1409,20 @@ pub(crate) fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The browser's cookie, or an MCP client's `Authorization: Bearer` header.
+/// The browser's cookie, or an MCP client's `Authorization: Bearer` header, which wins.
 pub(crate) fn session_token(headers: &HeaderMap) -> Option<String> {
+    bearer(headers).or_else(|| read_cookie(headers, SESSION_COOKIE))
+}
+
+/// The token in an `Authorization: Bearer` header, as a client that is no browser sends it.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
-        .or_else(|| read_cookie(headers, SESSION_COOKIE))
 }
 
 /// Stores a new session and returns its token. A user session keeps their GitHub token.

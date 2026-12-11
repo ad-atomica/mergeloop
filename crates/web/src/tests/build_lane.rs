@@ -336,6 +336,7 @@ async fn call(
         .method(method)
         .uri(format!("/api/w/1{path}"))
         .header("cookie", format!("mp_session={who}"))
+        .header("origin", DASHBOARD)
         .header("content-type", "application/json")
         .body(match method {
             "GET" => Body::empty(),
@@ -757,6 +758,7 @@ async fn only_a_signed_in_member_of_the_workspace_may_claim(pool: PgPool) {
 
     let elsewhere = Request::post("/api/w/2/builds/claim")
         .header("cookie", "mp_session=ana")
+        .header("origin", DASHBOARD)
         .body(Body::empty())
         .unwrap();
     assert_eq!(

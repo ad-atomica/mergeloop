@@ -140,8 +140,78 @@ fn state(
 fn serve(state: AppState) -> Router {
     routes::router()
         .fallback(ui::serve)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            same_origin,
+        ))
         .layer(axum::middleware::from_fn(no_store))
         .with_state(state)
+}
+
+/// Where callers that are no browser post, which read no cookie: GitHub's and Stripe's webhooks,
+/// which they sign, and an MCP client's registration and its trade of a code for a token.
+const NOT_FROM_BROWSERS: [&str; 3] = ["/webhooks/", "/oauth/register", "/oauth/token"];
+
+/// A request a cookie authenticates must come from MergeLoop's own pages, but for a read. Its
+/// cookies are `SameSite=Lax`, which a page on a sibling subdomain or another port of the same
+/// site passes, so such a page could post as the signed-in user. A browser says where a request
+/// comes from: its `Origin` must be the public URL's, or its `Sec-Fetch-Site` `same-origin`.
+/// Anything else is refused before it is routed. A bearer token is no browser's, and wins over
+/// the cookie: a page cannot send one to another origin, as this server answers no CORS.
+async fn same_origin(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = req.headers();
+    let read = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let cookie = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .any(|v| !v.as_bytes().trim_ascii().is_empty());
+    let path = req.uri().path();
+    if read
+        || !cookie
+        || auth::bearer(headers).is_some()
+        || NOT_FROM_BROWSERS.iter().any(|p| path.starts_with(p))
+    {
+        return next.run(req).await;
+    }
+    let sent_from = headers
+        .get(axum::http::header::ORIGIN)
+        .map(|v| v.as_bytes());
+    let from_here = sent_from
+        .zip(origin(&state.public_url))
+        .is_some_and(|(sent, ours)| sent.eq_ignore_ascii_case(ours.as_bytes()))
+        || headers.get("sec-fetch-site").map(|v| v.as_bytes()) == Some(b"same-origin");
+    if !from_here {
+        return ApiError::Status(
+            StatusCode::FORBIDDEN,
+            "This request came from another site: send it from MergeLoop's own pages.".into(),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+/// The origin of `url`, as a browser writes it in `Origin`: its scheme and host in lower case, and
+/// its port unless it is the scheme's own.
+fn origin(url: &str) -> Option<String> {
+    let uri: axum::http::Uri = url.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?.to_ascii_lowercase();
+    let own = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => 0,
+    };
+    Some(match uri.port_u16().filter(|p| *p != own) {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
 }
 
 /// Where every answer is someone's own: their session, workspace, sign-in or setup.
@@ -281,8 +351,12 @@ mod tests {
     mod allowed_org;
     mod build_lane;
     mod consent;
+    mod cross_site;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    /// The public URL of `web_config`, as a browser on the dashboard sends it in `Origin`.
+    const DASHBOARD: &str = "http://localhost:8080";
 
     fn now() -> i64 {
         std::time::SystemTime::now()
@@ -656,6 +730,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/w/{workspace}/repos/acme/app/pulls/7/queue"))
                 .header("cookie", cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"priority":true}"#))
                 .unwrap();
@@ -776,6 +851,7 @@ mod tests {
         let req = Request::post("/mcp")
             .header("content-type", "application/json")
             .header("cookie", "mp_session=old")
+            .header("origin", DASHBOARD)
             .body(Body::from(ping.to_string()))
             .unwrap();
         assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
@@ -920,6 +996,7 @@ mod tests {
                 let mut req = Request::builder()
                     .method(route.method.clone())
                     .uri(&path)
+                    .header("origin", DASHBOARD)
                     .header("content-type", "application/json");
                 if let Some((name, value)) = auth {
                     req = req.header(name, value);
@@ -1192,6 +1269,7 @@ mod tests {
             .unwrap();
         let start = Request::post("/api/setup/manifest")
             .header("cookie", "mp_session=setup")
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(Body::from(r#"{"owner":"acme","organization":true}"#))
             .unwrap();
@@ -1345,7 +1423,9 @@ mod tests {
             "/api/w/1/repos/o/secret/update",
             "/api/w/1/repos/o/secret/skill",
         ] {
-            let req = Request::post(path).header("cookie", &cookie);
+            let req = Request::post(path)
+                .header("cookie", &cookie)
+                .header("origin", DASHBOARD);
             let res = send(&router, req.body(Body::empty()).unwrap()).await;
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
         }
@@ -1396,6 +1476,7 @@ mod tests {
             .method(method)
             .uri(path)
             .header("cookie", cookie)
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(match body {
                 Some(b) => Body::from(b.to_string()),
@@ -1570,6 +1651,7 @@ mod tests {
         let put = |path: &str| {
             Request::put(path)
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"enabled":true}"#))
                 .unwrap()
@@ -2027,6 +2109,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/w/1/settings/chatgpt{path}"))
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .body(Body::empty())
                 .unwrap()
         };
@@ -2083,6 +2166,7 @@ mod tests {
                 .method("PUT")
                 .uri("/api/w/1/settings/api-keys/openai")
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::json!({ "value": key }).to_string()))
                 .unwrap()
@@ -2905,6 +2989,7 @@ mod tests {
             .method(method)
             .uri(path)
             .header(header.0, header.1)
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .unwrap();
@@ -3084,6 +3169,7 @@ mod tests {
             let path = format!("/api/w/1/repos/o/r/pulls/{number}/agent-review/retry");
             let req = Request::post(path)
                 .header(auth.0, auth.1)
+                .header("origin", DASHBOARD)
                 .body(Body::empty());
             send(&router, req.unwrap())
         };
