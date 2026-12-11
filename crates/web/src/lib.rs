@@ -536,6 +536,26 @@ mod tests {
         let (back, _) = redirect(&res);
         assert!(back.starts_with("/?error="), "{back}");
         assert!(!back.contains("555"), "{back}");
+
+        // A sign-in this browser started still says why GitHub ended it.
+        let res = send(
+            &router,
+            Request::get("/auth/login").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let (to_github, cookies) = redirect(&res);
+        let state = query_param(&to_github, "state");
+        let oauth = cookies.iter().find(|c| c.starts_with("mp_oauth=")).unwrap();
+        let res = send(
+            &router,
+            Request::get(format!("/auth/callback?error=access_denied&state={state}"))
+                .header("cookie", oauth.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (back, _) = redirect(&res);
+        assert!(back.contains("access_denied"), "{back}");
     }
 
     /// A store and vault on the router's database, as the router sees them.

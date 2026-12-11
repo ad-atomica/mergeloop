@@ -241,7 +241,6 @@ fn job_proxy_url(url: Option<String>, own_listener: bool, public_url: &str) -> R
     }
 }
 
-/// A GitHub organization's name. It goes in the paths of GitHub's API.
 /// The public URL with its scheme in lower case, as what reads it compares text: `HTTPS://`
 /// would otherwise send cookies without `Secure`, and turn webhooks off.
 fn public_url(value: String) -> String {
@@ -251,6 +250,7 @@ fn public_url(value: String) -> String {
     }
 }
 
+/// A GitHub organization's name. It goes in the paths of GitHub's API.
 fn allowed_org(value: Option<String>) -> Result<Option<String>> {
     let Some(org) = value else {
         return Ok(None);

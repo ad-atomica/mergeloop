@@ -645,11 +645,12 @@ async fn installation_of(
     Ok(id)
 }
 
-/// `repo` as `Seen` keys it: GitHub's names ignore case, so `O/R` and `o/r` are one entry.
+/// `repo` as `Seen` keys it: GitHub's names ignore ASCII case, so `O/R` and `o/r` are one
+/// entry. ASCII only: Unicode lowering would make the Kelvin sign `K` one with `k`.
 fn repo_key(repo: &RepoName) -> RepoName {
     RepoName {
-        owner: repo.owner.to_lowercase(),
-        name: repo.name.to_lowercase(),
+        owner: repo.owner.to_ascii_lowercase(),
+        name: repo.name.to_ascii_lowercase(),
     }
 }
 
@@ -1495,6 +1496,14 @@ fn error_redirect(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_key_folds_ascii_case_only() {
+        let r = |s: &str| RepoName::parse(s).unwrap();
+        assert_eq!(repo_key(&r("O/R")), repo_key(&r("o/r")));
+        // The Kelvin sign lowers to `k` in Unicode, but GitHub has no such name.
+        assert_ne!(repo_key(&r("o/\u{212A}")), repo_key(&r("o/k")));
+    }
 
     #[tokio::test]
     async fn install_return_keeps_the_new_workspace() {
