@@ -11,7 +11,7 @@ use mergepatrol_core::{Hold, LabelSpec, Labels, Person, PrNumber, PrSummary, Rep
 use crate::app::AsUser;
 use crate::codeowners::{self, CodeOwners};
 use crate::setup::Verdict;
-use crate::{Installation, ref_path};
+use crate::{Installation, percent_encode, ref_path};
 
 /// Marks the one comment per PR that MergeLoop keeps up to date.
 const STICKY_MARKER: &str = "<!-- mergeloop:status -->";
@@ -1428,7 +1428,10 @@ impl Installation {
         let res = self
             .request(
                 Method::DELETE,
-                &format!("/repos/{repo}/issues/{number}/labels/{label}"),
+                &format!(
+                    "/repos/{repo}/issues/{number}/labels/{}",
+                    percent_encode(label)
+                ),
                 None,
             )
             .await?;
@@ -1986,6 +1989,7 @@ mod tests {
             (404, "", "{}"),
             (404, "", "{}"),
             (200, "", "[]"),
+            (404, "", "{}"),
         ])
         .await;
         let branch = "team/topic#42?x";
@@ -1997,6 +2001,8 @@ mod tests {
             .await
             .unwrap();
         gh.pulls_from(&repo, branch).await.unwrap();
+        // A label is one path segment, its slash too.
+        gh.remove_label(&repo, 7, "merge/queue#1").await.unwrap();
         let encoded = "team/topic%2342%3Fx";
         assert_eq!(
             *requests.lock(),
@@ -2007,6 +2013,7 @@ mod tests {
                 format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
                 format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
                 format!("GET /repos/o/r/pulls?state=all&head=o:{encoded} HTTP/1.1"),
+                "DELETE /repos/o/r/issues/7/labels/merge%2Fqueue%231 HTTP/1.1".to_owned(),
             ]
         );
     }
