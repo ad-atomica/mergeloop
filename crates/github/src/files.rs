@@ -9,7 +9,7 @@ use mergepatrol_core::{ConfigPath, RepoName};
 
 use crate::app::AsUser;
 use crate::repo::TreeEntry;
-use crate::{Installation, percent_encode, ref_path};
+use crate::{Installation, ref_path};
 
 /// Repos per GraphQL query, when finding which have a file.
 const PER_QUERY: usize = 50;
@@ -331,7 +331,7 @@ impl Installation {
                 &format!(
                     "/repos/{repo}/pulls?state=open&head={}:{}",
                     repo.owner,
-                    percent_encode(branch)
+                    ref_path(branch)
                 ),
                 None,
             )

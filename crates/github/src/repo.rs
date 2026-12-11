@@ -2006,7 +2006,7 @@ mod tests {
                 format!("PATCH /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
                 format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
                 format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
-                "GET /repos/o/r/pulls?state=all&head=o:team%2Ftopic%2342%3Fx HTTP/1.1".to_owned(),
+                format!("GET /repos/o/r/pulls?state=all&head=o:{encoded} HTTP/1.1"),
             ]
         );
     }
