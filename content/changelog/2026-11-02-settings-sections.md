@@ -1,7 +1,7 @@
 ---
 title: Settings that fit on one screen
 kind: improved
-pr: 188
+pr: https://github.com/agent-labs-dev/mergeloop/pull/188
 image: /changelog/settings-sections/after.png
 ---
 

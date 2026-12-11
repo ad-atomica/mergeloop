@@ -1,7 +1,7 @@
 ---
 title: The agent fixes what its review finds
 kind: new
-pr: 198
+pr: https://github.com/agent-labs-dev/mergeloop/pull/198
 ---
 
 When the review sends a finding back, the agent now tries to fix it first: it pushes a commit, and the next review checks it. If it can't, the finding waits for the author as before. Findings a human asked about stay with humans.

@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/agent-labs-dev/mergepatrol"
+repository = "https://github.com/ad-atomica/mergeloop"
 
 # The Rust style we adopted from Google's guide. CONTRIBUTING.md says what we left out and why.
 [workspace.lints.rust]

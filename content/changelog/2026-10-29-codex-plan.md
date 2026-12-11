@@ -1,7 +1,7 @@
 ---
 title: Run Codex on your ChatGPT plan
 kind: new
-pr: 99
+pr: https://github.com/agent-labs-dev/mergeloop/pull/99
 image: /changelog/codex-plan/settings.png
 ---
 

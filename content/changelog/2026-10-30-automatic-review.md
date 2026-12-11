@@ -1,7 +1,7 @@
 ---
 title: The agent reviews each queued PR, and asks you only what it isn't sure of
 kind: new
-pr: 142
+pr: https://github.com/agent-labs-dev/mergeloop/pull/142
 image: /changelog/automatic-review/answer.png
 ---
 

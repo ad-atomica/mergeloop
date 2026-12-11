@@ -34,7 +34,7 @@ user who reads the entry care? If not, skip it.
    | --- | --- | --- |
    | `title` | yes | What the user gets, as a short sentence. Not the PR's Conventional Commit title. |
    | `kind` | yes | `new`, `improved` or `fixed`. Fixes fold into one list a day, without pictures. |
-   | `pr` | no | The PR number, linked from the entry. |
+   | `pr` | no | The PR number in this repo, linked from the entry. An entry that came from upstream, before the fork or brought across since, links upstream's PR by its full URL, such as `https://github.com/agent-labs-dev/mergeloop/pull/125`. |
    | `image` | no | The one picture that shows the change, shown under the first paragraph. |
 
    No other keys are accepted.

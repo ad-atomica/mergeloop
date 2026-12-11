@@ -1,7 +1,7 @@
 ---
 title: Read a PR's summary, timeline and code before you queue it
 kind: new
-pr: 119
+pr: https://github.com/agent-labs-dev/mergeloop/pull/119
 image: /changelog/open-pr-detail/summary.png
 ---
 

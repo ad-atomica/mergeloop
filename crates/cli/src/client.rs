@@ -39,12 +39,15 @@ impl Server {
         Ok(Server(parsed.as_str().trim_end_matches('/').to_owned()))
     }
 
-    /// `MERGELOOP_URL`, or the hosted MergeLoop.
+    /// `MERGELOOP_URL`. There is no default: a GitHub token goes only to a server the user named.
     pub fn from_env() -> Result<Self> {
-        let url = std::env::var("MERGELOOP_URL")
-            .ok()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "https://mergeloop.ai".into());
+        Self::from_var(std::env::var("MERGELOOP_URL").ok())
+    }
+
+    fn from_var(url: Option<String>) -> Result<Self> {
+        let url = url.filter(|u| !u.is_empty()).ok_or_else(|| {
+            anyhow!("MERGELOOP_URL is not set: set it to your MergeLoop server's URL")
+        })?;
         Server::parse(&url).context("MERGELOOP_URL")
     }
 
@@ -515,6 +518,16 @@ mod tests {
         assert!(!unanswered(&anyhow!(
             "report_build answered no JSON: <html>"
         )));
+    }
+
+    #[test]
+    fn no_server_is_named_without_mergeloop_url() {
+        for unset in [None, Some(String::new())] {
+            let err = Server::from_var(unset).unwrap_err().to_string();
+            assert!(err.contains("MERGELOOP_URL is not set"), "{err}");
+        }
+        let named = Server::from_var(Some("https://mergeloop.example.com/".into())).unwrap();
+        assert_eq!(named.url(), "https://mergeloop.example.com");
     }
 
     #[test]

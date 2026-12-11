@@ -1,7 +1,7 @@
 ---
 title: Everything the dashboard does, over MCP and the API
 kind: new
-pr: 136
+pr: https://github.com/agent-labs-dev/mergeloop/pull/136
 ---
 
 Coding agents and scripts can now do anything you can do in the dashboard: review a PR, read its

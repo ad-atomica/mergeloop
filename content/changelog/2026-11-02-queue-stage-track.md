@@ -1,7 +1,7 @@
 ---
 title: See where each PR is on its way to merging
 kind: improved
-pr: 201
+pr: https://github.com/agent-labs-dev/mergeloop/pull/201
 image: /changelog/queue-stage-track/after.png
 ---
 

@@ -1,7 +1,7 @@
 ---
 title: One track for each PR in the queue
 kind: improved
-pr: 209
+pr: https://github.com/agent-labs-dev/mergeloop/pull/209
 image: /changelog/one-queue-track/after.png
 ---
 

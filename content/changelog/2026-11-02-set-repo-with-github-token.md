@@ -1,7 +1,7 @@
 ---
 title: An agent with a GitHub token can turn a repo's queue on
 kind: fixed
-pr: 181
+pr: https://github.com/agent-labs-dev/mergeloop/pull/181
 ---
 
 `set_repo` takes a GitHub token from anyone with admin access to the repo, so an agent can turn

@@ -1,7 +1,7 @@
 ---
 title: Label an issue, and a developer's machine builds it into a merged PR
 kind: new
-pr: 317
+pr: https://github.com/agent-labs-dev/mergeloop/pull/317
 image: /changelog/build-lane/builds.png
 ---
 

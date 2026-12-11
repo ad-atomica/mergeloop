@@ -281,13 +281,15 @@ function Start({ off }: { off: boolean }) {
     [
       "Sign in on your machine",
       <>
-        with <Code>mergeloop login</Code>, once.
+        with <Code>export MERGELOOP_URL={window.location.origin}</Code>, then{" "}
+        <Code>mergeloop login</Code>, once.
       </>,
     ],
     [
       "Run the daemon",
       <>
-        with <Code>mergeloop daemon</Code>. It builds each issue into a PR, and lands it.
+        with <Code>mergeloop daemon</Code>, with <Code>MERGELOOP_URL</Code> still set. It builds
+        each issue into a PR, and lands it.
       </>,
     ],
   ];

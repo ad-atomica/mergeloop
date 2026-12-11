@@ -1,7 +1,7 @@
 ---
 title: The queue page shows what is in line and what is not yet
 kind: improved
-pr: 194
+pr: https://github.com/agent-labs-dev/mergeloop/pull/194
 image: /changelog/queue-split-list/after.png
 ---
 
