@@ -66,6 +66,15 @@ pub enum ExecutorConfig {
         namespace: String,
         warm_pool: String,
     },
+    /// A Kelos Task per rebase or fix job, which a TaskSpawner in `namespace` creates when the
+    /// orchestrator posts the job to its source of the generic webhook at `webhook_url`. The
+    /// Task reaches back to `job_proxy_url`. No review: the spawners hold the agents.
+    Kelos {
+        namespace: String,
+        webhook_url: String,
+        rebase_source: String,
+        fix_source: String,
+    },
 }
 
 pub struct HostedApp {
@@ -150,8 +159,11 @@ impl Config {
                     namespace: opt("MERGEPATROL_SANDBOX_NAMESPACE", "mergepatrol-jobs"),
                     warm_pool: opt("MERGEPATROL_SANDBOX_WARM_POOL", "mergepatrol-job"),
                 },
+                "kelos" => kelos(var)?,
                 other => {
-                    bail!("MERGEPATROL_EXECUTOR: {other:?} is not local, docker or agent-sandbox")
+                    bail!(
+                        "MERGEPATROL_EXECUTOR: {other:?} is not local, docker, agent-sandbox or kelos"
+                    )
                 }
             },
             posthog_key: var("MERGEPATROL_POSTHOG_KEY"),
@@ -233,7 +245,17 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };
-    // The value is not repeated in the errors: it may hold a password.
+    let url = http_root(&value)?;
+    let path = url.path().trim_end_matches('/').to_ascii_lowercase();
+    if path.ends_with("/v1") || path.ends_with("/v1/responses") {
+        bail!("{url} ends in /v1 or /v1/responses: give the root, as the proxy adds /v1/responses");
+    }
+    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+}
+
+/// An http or https URL of only a scheme, host, port and path. The value is not repeated in the
+/// errors: it may hold a password.
+fn http_root(value: &str) -> Result<reqwest::Url> {
     let url = reqwest::Url::parse(value.trim()).context("not a URL")?;
     if !url.username().is_empty()
         || url.password().is_some()
@@ -245,11 +267,52 @@ fn openai_upstream(value: Option<String>) -> Result<Option<String>> {
     if !matches!(url.scheme(), "http" | "https") || url.host().is_none() {
         bail!("not an http or https URL");
     }
-    let path = url.path().trim_end_matches('/').to_ascii_lowercase();
-    if path.ends_with("/v1") || path.ends_with("/v1/responses") {
-        bail!("{url} ends in /v1 or /v1/responses: give the root, as the proxy adds /v1/responses");
+    Ok(url)
+}
+
+/// `MERGEPATROL_EXECUTOR=kelos`'s settings, from `var`.
+fn kelos(var: impl Fn(&str) -> Option<String>) -> Result<ExecutorConfig> {
+    const NAMESPACE: &str = "MERGEPATROL_KELOS_NAMESPACE";
+    const WEBHOOK: &str = "MERGEPATROL_KELOS_WEBHOOK_URL";
+    let namespace = var(NAMESPACE).with_context(|| {
+        format!("{NAMESPACE} is not set: the namespace of the TaskSpawners and their Tasks")
+    })?;
+    // A namespace, and a source as Kelos accepts one: a DNS label.
+    let is_name = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 63
+            && s.bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+            && !s.starts_with('-')
+            && !s.ends_with('-')
+    };
+    if !is_name(&namespace) {
+        bail!("{NAMESPACE}: not a namespace name");
     }
-    Ok(Some(url.as_str().trim_end_matches('/').to_owned()))
+    let webhook = var(WEBHOOK).with_context(|| {
+        format!("{WEBHOOK} is not set: the root of Kelos's generic webhook server")
+    })?;
+    let webhook_url = http_root(&webhook).context(WEBHOOK)?;
+    if webhook_url
+        .path()
+        .trim_end_matches('/')
+        .ends_with("/webhook")
+    {
+        bail!("{WEBHOOK}: give the root, without /webhook: MergeLoop adds /webhook/<source>");
+    }
+    let source = |name: &str, default: &str| {
+        let source = var(name).unwrap_or_else(|| default.to_owned());
+        if !is_name(&source) {
+            bail!("{name}: give a TaskSpawner's source: lowercase letters, digits and -");
+        }
+        Ok(source)
+    };
+    Ok(ExecutorConfig::Kelos {
+        namespace,
+        webhook_url: webhook_url.as_str().trim_end_matches('/').to_owned(),
+        rebase_source: source("MERGEPATROL_KELOS_SOURCE_REBASE", "mergeloop-rebase")?,
+        fix_source: source("MERGEPATROL_KELOS_SOURCE_FIX", "mergeloop-fix")?,
+    })
 }
 
 /// Where jobs reach the orchestrator. The dashboard's address is wrong with a listener of their
@@ -340,6 +403,94 @@ mod tests {
             "/",
         ] {
             assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    fn kelos_from(vars: &[(&str, &str)]) -> Result<ExecutorConfig> {
+        let vars: std::collections::HashMap<String, String> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        kelos(|name| vars.get(name).cloned().filter(|v| !v.is_empty()))
+    }
+
+    #[test]
+    fn the_kelos_settings_are_checked_at_startup() {
+        const NS: (&str, &str) = ("MERGEPATROL_KELOS_NAMESPACE", "kelos-agents");
+        const URL: &str = "MERGEPATROL_KELOS_WEBHOOK_URL";
+        let ok = kelos_from(&[NS, (URL, "http://kelos-webhook-generic.kelos-system:8443/")]);
+        let Ok(ExecutorConfig::Kelos {
+            namespace,
+            webhook_url,
+            rebase_source,
+            fix_source,
+        }) = ok
+        else {
+            panic!("not kelos");
+        };
+        assert_eq!(namespace, "kelos-agents");
+        assert_eq!(
+            webhook_url,
+            "http://kelos-webhook-generic.kelos-system:8443"
+        );
+        assert_eq!(rebase_source, "mergeloop-rebase");
+        assert_eq!(fix_source, "mergeloop-fix");
+        let Ok(ExecutorConfig::Kelos {
+            rebase_source,
+            fix_source,
+            ..
+        }) = kelos_from(&[
+            NS,
+            (URL, "http://kelos:8443"),
+            ("MERGEPATROL_KELOS_SOURCE_REBASE", "atomica-rebase"),
+            ("MERGEPATROL_KELOS_SOURCE_FIX", "atomica-fix-2"),
+        ])
+        else {
+            panic!("not kelos");
+        };
+        assert_eq!(
+            (rebase_source.as_str(), fix_source.as_str()),
+            ("atomica-rebase", "atomica-fix-2")
+        );
+
+        let err = |vars: &[(&str, &str)]| format!("{:#}", kelos_from(vars).err().unwrap());
+        assert!(
+            err(&[(URL, "http://kelos:8443")]).contains("MERGEPATROL_KELOS_NAMESPACE is not set")
+        );
+        assert!(err(&[NS]).contains("MERGEPATROL_KELOS_WEBHOOK_URL is not set"));
+        assert!(
+            err(&[
+                ("MERGEPATROL_KELOS_NAMESPACE", "Kelos"),
+                (URL, "http://kelos:8443")
+            ])
+            .contains("not a namespace")
+        );
+        let secret = err(&[NS, (URL, "http://user:hunter2@kelos:8443")]);
+        assert!(secret.contains("MERGEPATROL_KELOS_WEBHOOK_URL"), "{secret}");
+        assert!(!secret.contains("hunter2"), "{secret}");
+        for bad in [
+            "http://kelos:8443/webhook",
+            "http://kelos:8443?token=hunter2",
+            "kelos:8443",
+        ] {
+            let e = err(&[NS, (URL, bad)]);
+            assert!(!e.contains("hunter2"), "{e}");
+        }
+        for bad in [
+            "a/b",
+            "..",
+            "a b",
+            "%2F",
+            "Atomica-Fix",
+            "atomica_fix.v2",
+            "-a",
+        ] {
+            let e = err(&[
+                NS,
+                (URL, "http://kelos:8443"),
+                ("MERGEPATROL_KELOS_SOURCE_FIX", bad),
+            ]);
+            assert!(e.contains("MERGEPATROL_KELOS_SOURCE_FIX"), "{bad}: {e}");
         }
     }
 }

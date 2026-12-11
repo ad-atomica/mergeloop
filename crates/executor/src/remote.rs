@@ -1,6 +1,7 @@
-//! Jobs that run on another machine and reach the orchestrator over HTTP: in production, one
-//! GKE sandbox per job (`crate::sandbox`). A job's only way in is its link, which holds a
-//! single-use token: it fetches its spec once, uploads its output, and says it is done.
+//! Jobs that run on another machine and reach the orchestrator over HTTP: one GKE sandbox per
+//! job (`crate::sandbox`), or one Kelos Task (`crate::kelos`). A job's only way in is its link,
+//! which holds a single-use token: it fetches its spec once, uploads its output, and says it is
+//! done.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,8 @@ use axum::routing::{get, post};
 use parking_lot::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::oneshot;
+
+use mergepatrol_core::SpendTask;
 
 use crate::Executor;
 use crate::protocol::{JobResult, JobSpec, MAX_BUNDLE_BYTES, OUTPUT_FILES};
@@ -211,11 +214,14 @@ pub async fn upload(link: &str, out: &Path, chunk: usize) -> Result<()> {
 /// Starts `mergepatrol job --remote <link>` somewhere.
 #[async_trait]
 pub trait Launch: Send + Sync {
-    async fn launch(&self, job_id: &str, link: &str) -> Result<Box<dyn Launched>>;
+    /// `task` is what the job does, for a launcher that runs each kind of job its own way.
+    async fn launch(&self, job_id: &str, task: SpendTask, link: &str) -> Result<Box<dyn Launched>>;
 }
 
-/// Dropping it stops the job, if it still runs, and frees its machine: after the job, after an
-/// error, and when the job is cut off because its queue stopped.
+/// Dropping it stops the job, if it still runs, and frees its machine, where the launcher may:
+/// after the job, after an error, and when the job is cut off because its queue stopped. Where it
+/// may not, as for a Kelos Task, the job runs on, but its link has closed and its model token has
+/// been revoked by then.
 #[async_trait]
 pub trait Launched: Send + Sync {
     /// Returns when the job's machine is done with it: `Err` with why, if it failed.
@@ -242,7 +248,10 @@ impl Executor for RemoteExecutor {
             self.base_url.trim_end_matches('/'),
             closed.token
         );
-        let job = self.launch.launch(job_id, &link).await?;
+        let job = self
+            .launch
+            .launch(job_id, spec.task.spend_task(), &link)
+            .await?;
         let ended = tokio::select! {
             _ = &mut done => None,
             ended = job.ended() => Some(ended),
@@ -339,7 +348,7 @@ mod tests {
 
     #[async_trait]
     impl Launch for InProcess {
-        async fn launch(&self, _: &str, link: &str) -> Result<Box<dyn Launched>> {
+        async fn launch(&self, _: &str, _: SpendTask, link: &str) -> Result<Box<dyn Launched>> {
             let (link, behave) = (link.to_owned(), self.behave);
             let task = tokio::spawn(async move {
                 let spec = fetch_spec(&link).await?;
@@ -462,6 +471,42 @@ mod tests {
         assert!(ended.is_ok(), "{ended:?}");
         let ended = watched(MAX_FAILED_POLLS).await;
         assert!(ended.is_err(), "{ended:?}");
+    }
+
+    /// Records the task of each launch, then fails it.
+    struct Recorded(Arc<Mutex<Vec<SpendTask>>>);
+
+    #[async_trait]
+    impl Launch for Recorded {
+        async fn launch(&self, _: &str, task: SpendTask, _: &str) -> Result<Box<dyn Launched>> {
+            self.0.lock().push(task);
+            bail!("not launched")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_launcher_learns_what_the_job_does() {
+        let tasks = Arc::new(Mutex::new(Vec::new()));
+        let ex = RemoteExecutor {
+            mailbox: Arc::new(Mailbox::default()),
+            base_url: "http://orch".into(),
+            launch: Box::new(Recorded(tasks.clone())),
+            timeout: Duration::from_secs(10),
+        };
+        let out = tempfile::tempdir().unwrap();
+        let mut spec = spec();
+        for task in [
+            crate::protocol::Task::Rebase,
+            crate::protocol::Task::FixChecks { failures: vec![] },
+            serde_json::from_value(serde_json::json!({ "type": "review" })).unwrap(),
+        ] {
+            spec.task = task;
+            assert!(ex.run("j", &spec, out.path()).await.is_err());
+        }
+        assert_eq!(
+            *tasks.lock(),
+            [SpendTask::Rebase, SpendTask::Fix, SpendTask::Review]
+        );
     }
 
     #[tokio::test]

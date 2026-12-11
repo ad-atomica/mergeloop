@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
+use mergepatrol_core::SpendTask;
 use serde_json::{Value, json};
 
 use crate::remote::{Launch, Launched, watch};
@@ -53,9 +54,12 @@ impl Kube {
         })
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+    async fn request(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let token = tokio::fs::read_to_string(&self.token_file).await?;
-        let res = req.bearer_auth(token.trim()).send().await?;
+        Ok(req.bearer_auth(token.trim()).send().await?)
+    }
+
+    async fn body(res: reqwest::Response) -> Result<Value> {
         let status = res.status();
         let body: Value = res.json().await.unwrap_or(Value::Null);
         if !status.is_success() {
@@ -64,9 +68,24 @@ impl Kube {
         Ok(body)
     }
 
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        Self::body(self.request(req).await?).await
+    }
+
     async fn get(&self, path: &str) -> Result<Value> {
         self.send(self.http.get(format!("{}/{path}", self.base)))
             .await
+    }
+
+    /// As `get`, but `None` when the object does not exist.
+    pub(crate) async fn find(&self, path: &str) -> Result<Option<Value>> {
+        let res = self
+            .request(self.http.get(format!("{}/{path}", self.base)))
+            .await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Self::body(res).await.map(Some)
     }
 }
 
@@ -83,7 +102,7 @@ pub struct SandboxLaunch {
 
 #[async_trait]
 impl Launch for SandboxLaunch {
-    async fn launch(&self, job_id: &str, link: &str) -> Result<Box<dyn Launched>> {
+    async fn launch(&self, job_id: &str, _: SpendTask, link: &str) -> Result<Box<dyn Launched>> {
         let shutdown = time::OffsetDateTime::from(SystemTime::now() + self.timeout)
             .format(&time::format_description::well_known::Rfc3339)?;
         let claim = self
@@ -337,7 +356,7 @@ mod tests {
         });
         let job = launcher(&api)
             .await
-            .launch("o-r-1", "http://orch/jobs/t")
+            .launch("o-r-1", SpendTask::Rebase, "http://orch/jobs/t")
             .await
             .unwrap();
         assert_eq!(
