@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use mergepatrol_core::{CheckFailure, RepoName};
 
-use crate::Installation;
+use crate::{Installation, ref_path};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CheckState {
@@ -207,7 +207,7 @@ impl Installation {
         let res = self
             .request(
                 Method::GET,
-                &format!("/repos/{repo}/rules/branches/{branch}"),
+                &format!("/repos/{repo}/rules/branches/{}", ref_path(branch)),
                 None,
             )
             .await?;
@@ -248,7 +248,10 @@ impl Installation {
         let res = self
             .request(
                 Method::GET,
-                &format!("/repos/{repo}/branches/{branch}/protection/required_status_checks"),
+                &format!(
+                    "/repos/{repo}/branches/{}/protection/required_status_checks",
+                    ref_path(branch)
+                ),
                 None,
             )
             .await?;

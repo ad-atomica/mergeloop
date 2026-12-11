@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use mergepatrol_core::{Hold, LabelSpec, Labels, Person, PrNumber, PrSummary, RepoName, Review};
 
-use crate::Installation;
 use crate::app::AsUser;
 use crate::codeowners::{self, CodeOwners};
 use crate::setup::Verdict;
+use crate::{Installation, ref_path};
 
 /// Marks the one comment per PR that MergeLoop keeps up to date.
 const STICKY_MARKER: &str = "<!-- mergeloop:status -->";
@@ -803,7 +803,7 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/git/ref/heads/{branch}"),
+                &format!("/repos/{repo}/git/ref/heads/{}", ref_path(branch)),
                 None,
             )
             .await?;
@@ -828,7 +828,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -842,7 +846,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -855,7 +863,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -873,7 +885,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -945,7 +961,7 @@ impl Installation {
         let res = self
             .request(
                 Method::DELETE,
-                &format!("/repos/{repo}/git/refs/{name}"),
+                &format!("/repos/{repo}/git/refs/{}", ref_path(name)),
                 None,
             )
             .await?;
@@ -1087,7 +1103,7 @@ impl Installation {
         let _: Value = self
             .rest(
                 Method::PATCH,
-                &format!("/repos/{repo}/git/refs/heads/{branch}"),
+                &format!("/repos/{repo}/git/refs/heads/{}", ref_path(branch)),
                 Some(json!({ "sha": sha, "force": false })),
             )
             .await?;
@@ -1099,7 +1115,7 @@ impl Installation {
         let res = self
             .request(
                 Method::DELETE,
-                &format!("/repos/{repo}/git/refs/heads/{branch}"),
+                &format!("/repos/{repo}/git/refs/heads/{}", ref_path(branch)),
                 None,
             )
             .await?;
@@ -1956,6 +1972,43 @@ mod tests {
 
     fn pull_response(node: Value) -> &'static str {
         leak(json!({ "data": { "repository": { "pullRequest": node } } }).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_branch_name_reaches_github_whole() {
+        // Raw in a URL, what follows `#` or `?` never reaches GitHub: a delete or a move of
+        // `topic#42` would be one of `topic`.
+        let repo = RepoName::parse("o/r").unwrap();
+        let (gh, requests) = fake::serve(vec![
+            (200, "", r#"{"object":{"sha":"s"}}"#),
+            (200, "", r#"{"behind_by":0}"#),
+            (200, "", "{}"),
+            (404, "", "{}"),
+            (404, "", "{}"),
+            (200, "", "[]"),
+        ])
+        .await;
+        let branch = "team/topic#42?x";
+        gh.branch_sha(&repo, branch).await.unwrap();
+        gh.behind(&repo, "main", branch).await.unwrap();
+        gh.fast_forward_branch(&repo, branch, "s").await.unwrap();
+        gh.delete_branch(&repo, branch).await.unwrap();
+        gh.delete_ref(&repo, &format!("refs/heads/{branch}"))
+            .await
+            .unwrap();
+        gh.pulls_from(&repo, branch).await.unwrap();
+        let encoded = "team/topic%2342%3Fx";
+        assert_eq!(
+            *requests.lock(),
+            [
+                format!("GET /repos/o/r/git/ref/heads/{encoded} HTTP/1.1"),
+                format!("GET /repos/o/r/compare/main...{encoded} HTTP/1.1"),
+                format!("PATCH /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                "GET /repos/o/r/pulls?state=all&head=o:team%2Ftopic%2342%3Fx HTTP/1.1".to_owned(),
+            ]
+        );
     }
 
     #[tokio::test]

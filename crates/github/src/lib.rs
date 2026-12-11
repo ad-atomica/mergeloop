@@ -27,6 +27,16 @@ pub use repo::{
 };
 pub use setup::{AppCredentials, GithubUser};
 
+/// The ref `name`, as `heads/x` or a branch's `team/x`, for the end of a URL's path: each of its
+/// segments percent-encoded, its slashes kept. Raw, what follows a `#` or `?` never reaches
+/// GitHub, and a call is for another branch.
+pub(crate) fn ref_path(name: &str) -> String {
+    name.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
 /// `s` as one part of a URL: a path segment or a query value.
 pub fn percent_encode(s: &str) -> String {
     s.bytes()

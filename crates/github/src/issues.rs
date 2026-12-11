@@ -194,7 +194,11 @@ impl Installation {
         let prs: Vec<Value> = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/pulls?state=all&head={}:{branch}", repo.owner),
+                &format!(
+                    "/repos/{repo}/pulls?state=all&head={}:{}",
+                    repo.owner,
+                    percent_encode(branch)
+                ),
                 None,
             )
             .await?;
