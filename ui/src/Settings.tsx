@@ -219,9 +219,12 @@ function BuildLane({ workspace }: { workspace: number }) {
           {on ? (
             <>
               <span className="font-medium">On.</span> A developer who may push to a repo builds its
-              labeled issues with{" "}
-              <code className="rounded bg-sunken px-1 text-xs">mergeloop login</code> once, then{" "}
-              <code className="rounded bg-sunken px-1 text-xs">mergeloop daemon</code>.{" "}
+              labeled issues: with{" "}
+              <code className="rounded bg-sunken px-1 text-xs">
+                MERGELOOP_URL={window.location.origin}
+              </code>{" "}
+              set, <code className="rounded bg-sunken px-1 text-xs">mergeloop login</code> once,
+              then <code className="rounded bg-sunken px-1 text-xs">mergeloop daemon</code>.{" "}
               <Link to="/$account/builds" params={{ account }} className={link}>
                 See the builds
               </Link>

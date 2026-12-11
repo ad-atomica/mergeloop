@@ -12,7 +12,7 @@ the file leaves out stays `mergepatrol`, and updating the repo's skill moves it 
 `skills/mergepatrol` to `skills/mergeloop`. Self-hosting still reads the `MERGEPATROL_*`
 environment variables.
 
-This repo, `ad-atomica/mergeloop`, began as a fork of `agent-labs-dev/mergeloop` and now goes its own way. Changelog entries from before the fork link to upstream's PRs.
+This repo, `ad-atomica/mergeloop`, began as a fork of `agent-labs-dev/mergeloop` and now goes its own way. Where this README describes the hosted MergeLoop at mergeloop.ai, the public Merge Loop App or its pricing, it describes upstream's service, not this repo's. Changelog entries that came from upstream link to upstream's PRs.
 
 ## Try it
 
@@ -343,7 +343,7 @@ Each push to `main` that changes it rebuilds it, for macOS and Linux on Apple si
 
 `mergeloop` queues the PR, waits until it needs something of the agent, prints that need as JSON, and exits. `brief` says what to do, such as working the review's threads or fixing what got the PR ejected, and `then` is the command to run once done, which waits for the next need. The exit code says what kind it is: 0 work for the agent, 10 merged, 11 ejected, 12 waiting on a human, which includes a repo whose queue does not run (`needs: off`, with the brief naming why), 2 an error. An agent runs it in the background, so it hears of the next need as soon as there is one, and nothing runs between needs. `mergeloop call <tool> '<json>'` runs any other tool, as a brief names it.
 
-It talks to the MergeLoop server that `MERGELOOP_URL` names, and refuses to run without it, and acts as the first of: `MERGELOOP_TOKEN`, a GitHub token; the session from `mergeloop login`; the GitHub token from `gh auth token`. The `next_need` tool is the same loop, for an agent over MCP alone.
+It talks to the MergeLoop server that `MERGELOOP_URL` names, and refuses to run without it. A `mergeloop` installed from `agent-labs-dev/mergeloop` instead sends your token to mergeloop.ai when `MERGELOOP_URL` is unset: if `mergeloop --help` says `Default https://mergeloop.ai`, install it again as above. It acts as the first of: `MERGELOOP_TOKEN`, a GitHub token; the session from `mergeloop login`; the GitHub token from `gh auth token`. The `next_need` tool is the same loop, for an agent over MCP alone.
 
 `mergeloop login` signs you in to MergeLoop in the browser, through the same OAuth an MCP client uses. It prints a short code, such as `WXYZ-2345`; allow the sign-in only when the page shows the same code. It keeps the session in `~/.mergeloop/session/session.json`, which only you can read. With it, `mergeloop call` reaches the tools marked **Sign-in** below, and acts as you rather than as a GitHub token. A session belongs to the server it was made on: sign in again for another `MERGELOOP_URL`. A session the server no longer takes, after 30 days unused or once GitHub stops taking your token, is an error that says to run `mergeloop login` again. `mergeloop logout` ends the session on the server and forgets it.
 
@@ -643,7 +643,7 @@ In production the job containers use gVisor (`runsc`) on a network that cannot r
 
 The job image has git, the Claude and Codex CLIs, Rust, Go, Python with uv, and Node with pnpm and Bun, for the verify commands and for the agent, which regenerates a generated file that conflicts with the repo's own tools.
 
-Until a release is published, build both images from source with `docker compose up --build`. Each release publishes both images, tagged with its version and `latest`: `ghcr.io/ad-atomica/mergeloop`, the orchestrator, and `ghcr.io/ad-atomica/mergeloop-job`. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/ad-atomica/mergeloop-job:<version>`.
+Each release publishes both images, tagged with its version and `latest`: `ghcr.io/ad-atomica/mergeloop`, the orchestrator, and `ghcr.io/ad-atomica/mergeloop-job`. To run a release instead of building, set `MERGEPATROL_JOB_IMAGE=ghcr.io/ad-atomica/mergeloop-job:<version>`.
 
 ## On GCP
 

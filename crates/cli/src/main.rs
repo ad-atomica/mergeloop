@@ -153,8 +153,9 @@ async fn run(args: &[String]) -> Result<u8> {
             Ok(if is_error { 1 } else { 0 })
         }
         Cmd::Land { pr, after } => {
+            let server = server()?;
             let (repo, number) = resolve(pr)?;
-            let client = Client::for_command(server()?, session::path)?;
+            let client = Client::for_command(server, session::path)?;
             land(&client, &repo, number, after).await
         }
     }

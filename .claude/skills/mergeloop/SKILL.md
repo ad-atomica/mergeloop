@@ -21,7 +21,7 @@ When the `mergeloop` MCP server is connected (an older connection may be named `
 
 ## With the `mergeloop` command
 
-Land a PR with the `mergeloop` command instead of the steps below. If it is not on the PATH, install it, for macOS or Linux:
+Land a PR with the `mergeloop` command instead of the steps below. If it is not on the PATH, or `mergeloop --help` says `Default https://mergeloop.ai` (an older build that sends your token there), install it, for macOS or Linux:
 
 ```sh
 mkdir -p ~/.local/bin && gh release download cli-latest -R ad-atomica/mergeloop \

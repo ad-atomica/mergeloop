@@ -88,10 +88,16 @@ impl Pr {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
         };
         match path.split('/').collect::<Vec<_>>()[..] {
-            [owner, name, "pull", n] if name_ok(owner) && name_ok(name) => Ok(Pr {
-                repo: Some(format!("{owner}/{name}")),
-                number: number(n)?,
-            }),
+            [owner, name, "pull", n] if name_ok(owner) && name_ok(name) => {
+                let repo = format!("{owner}/{name}");
+                let ours = REPO
+                    .strip_prefix("https://github.com/")
+                    .is_some_and(|r| r.eq_ignore_ascii_case(&repo));
+                Ok(Pr {
+                    repo: (!ours).then_some(repo),
+                    number: number(n)?,
+                })
+            }
             _ => Err(format!("pr {value:?} is not a number or a GitHub PR's URL")),
         }
     }
@@ -515,6 +521,15 @@ mod tests {
         assert!(pr_link(&e).contains(
             "href=\"https://github.com/agent-labs-dev/mergeloop/pull/425\">agent-labs-dev/mergeloop#425<"
         ));
+        let own_url =
+            "---\ntitle: T\nkind: new\npr: https://github.com/AD-Atomica/mergeloop/pull/7\n---\n";
+        assert_eq!(
+            parse("2026-10-30-a", own_url).unwrap().pr,
+            Some(Pr {
+                repo: None,
+                number: 7
+            })
+        );
         let own = parse("2026-10-30-a", ok).unwrap();
         assert!(pr_link(&own).contains(&format!("href=\"{REPO}/pull/7\">#7<")));
         for (stem, bad) in [
