@@ -46,7 +46,7 @@ Files:
 
 Environment:
   MERGELOOP_TOKEN   A GitHub token, sent instead of the session.
-  MERGELOOP_URL     The MergeLoop server. Default https://mergeloop.ai.";
+  MERGELOOP_URL     The MergeLoop server. Required.";
 
 const DAEMON_USAGE: &str = "\
 Build the build lane's tasks, until stopped.
@@ -104,7 +104,8 @@ enum Cmd {
 }
 
 async fn run(args: &[String]) -> Result<u8> {
-    let server = Server::from_env()?;
+    // Read only by the commands that reach the server, so help and version need no server.
+    let server = Server::from_env;
     match parse(args)? {
         Cmd::Help => {
             println!("{USAGE}");
@@ -115,11 +116,13 @@ async fn run(args: &[String]) -> Result<u8> {
             Ok(0)
         }
         Cmd::Login => {
+            let server = server()?;
             let who = login::login(&server, &session::path()?, login::open_browser).await?;
             eprintln!("mergeloop: signed in to {} as {who}", server.url());
             Ok(0)
         }
         Cmd::Logout => {
+            let server = server()?;
             if login::logout(&server, &session::path()?).await? {
                 eprintln!("mergeloop: signed out of {}", server.url());
             } else {
@@ -135,7 +138,7 @@ async fn run(args: &[String]) -> Result<u8> {
             let home = home()?;
             let path = config.unwrap_or_else(|| daemon::config::default_path(&home));
             let config = daemon::config::Config::load(&path, &home)?;
-            let client = Client::signed_in(&server, &session::path()?)?;
+            let client = Client::signed_in(&server()?, &session::path()?)?;
             let stop = async {
                 let _ = tokio::signal::ctrl_c().await;
             };
@@ -144,14 +147,14 @@ async fn run(args: &[String]) -> Result<u8> {
         }
         Cmd::Call { tool, args } => {
             let args = call_args(args.as_deref())?;
-            let client = Client::for_command(server, session::path)?;
+            let client = Client::for_command(server()?, session::path)?;
             let (text, is_error) = client.tool(&tool, args).await?;
             println!("{text}");
             Ok(if is_error { 1 } else { 0 })
         }
         Cmd::Land { pr, after } => {
             let (repo, number) = resolve(pr)?;
-            let client = Client::for_command(server, session::path)?;
+            let client = Client::for_command(server()?, session::path)?;
             land(&client, &repo, number, after).await
         }
     }
