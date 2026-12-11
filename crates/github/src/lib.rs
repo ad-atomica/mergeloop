@@ -16,7 +16,7 @@ pub use app::{
 };
 pub use checks::{
     BranchRules, CheckListing, CheckState, Checks, FailedJob, JobFailure, ListedCheckRun,
-    ListedWorkflowRun,
+    ListedWorkflowRun, RerunRefused,
 };
 pub use codeowners::CodeOwners;
 pub use files::{BranchFile, ConfigFile, GitObject, ObjectsAt, Proposal, PullRef, SYMLINK_MODE};

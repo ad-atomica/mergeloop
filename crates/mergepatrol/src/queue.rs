@@ -26,7 +26,7 @@ use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
     App, AppCredentials, BranchMerge, BranchMove, CheckState, FailedJob, Installation,
-    MergeOutcome, PullRequest, RateLimited, RepoSnapshot,
+    MergeOutcome, PullRequest, RateLimited, RepoSnapshot, RerunRefused,
 };
 use mergepatrol_store::{AgentTask, Change, GITHUB_APP, LaneKey, PgStore, Scope, Store, Vault};
 use parking_lot::Mutex;
@@ -3129,8 +3129,11 @@ pub(crate) async fn rerun_failed(
             Ok(failed) => jobs.extend(failed),
             Err(e) => tracing::warn!(%repo, run, "reading the failed jobs: {e:#}"),
         }
-        if let Err(e) = gh.rerun_failed_jobs(repo, sha, *run).await {
-            return Ok(Event::RerunFailed(format!("{e:#}")));
+        // Only a refusal stands: a failure on the way, as a 502, is the job's to try again.
+        match gh.rerun_failed_jobs(repo, sha, *run).await {
+            Ok(()) => {}
+            Err(e) if e.is::<RerunRefused>() => return Ok(Event::RerunFailed(format!("{e:#}"))),
+            Err(e) => return Err(e),
         }
     }
     if !jobs.is_empty() {

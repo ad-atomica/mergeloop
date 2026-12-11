@@ -68,6 +68,19 @@ impl std::fmt::Display for JobFailure {
     }
 }
 
+/// GitHub will not run a workflow run's failed jobs again, and says why: sending the request
+/// again would not change that.
+#[derive(Debug)]
+pub struct RerunRefused(pub String);
+
+impl std::fmt::Display for RerunRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub refused to run the failed jobs again: {}", self.0)
+    }
+}
+
+impl std::error::Error for RerunRefused {}
+
 /// The checks on one commit, by name. Check runs and commit statuses both count.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Checks {
@@ -348,16 +361,22 @@ impl Installation {
     }
 
     /// Runs the failed jobs of the workflow run `run_id` again. GitHub needs the App's
-    /// `actions: write` permission for it.
+    /// `actions: write` permission for it. A [`RerunRefused`] when GitHub will not run them
+    /// again: 403, no permission or a run that cannot be run again; 404, the run gone; 409 and
+    /// 422, a run still going or too old. Any other failure may pass when sent again.
     pub async fn rerun_failed_jobs(&self, repo: &RepoName, run_id: u64) -> Result<()> {
         let path = format!("/repos/{repo}/actions/runs/{run_id}/rerun-failed-jobs");
         let res = self.request(Method::POST, &path, None).await?;
         match res.status {
             s if s.is_success() => Ok(()),
-            StatusCode::FORBIDDEN => bail!(
-                "GitHub refused to run the failed jobs again: {}",
-                self.why_actions_refused(&res.body).await
-            ),
+            StatusCode::FORBIDDEN => {
+                Err(RerunRefused(self.why_actions_refused(&res.body).await).into())
+            }
+            s @ (StatusCode::NOT_FOUND
+            | StatusCode::CONFLICT
+            | StatusCode::UNPROCESSABLE_ENTITY) => {
+                Err(RerunRefused(format!("{s} {}", res.body)).into())
+            }
             s => bail!("POST {path}: {s} {}", res.body),
         }
     }
@@ -1397,11 +1416,9 @@ mod tests {
             requests.lock()[3],
             "POST /repos/o/r/actions/runs/1/rerun-failed-jobs HTTP/1.1"
         );
-        let pending = gh
-            .rerun_failed_jobs(&repo, 1)
-            .await
-            .unwrap_err()
-            .to_string();
+        let pending = gh.rerun_failed_jobs(&repo, 1).await.unwrap_err();
+        assert!(pending.is::<RerunRefused>(), "{pending:#}");
+        let pending = pending.to_string();
         assert!(
             pending.contains("request for the `actions: write` permission is pending"),
             "{pending}"
@@ -1428,6 +1445,29 @@ mod tests {
                 && unread.contains("reading the App's permissions failed"),
             "{unread}"
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_rerun_github_will_not_run_is_refused() {
+        let (gh, _) = crate::app::fake::serve(vec![
+            (404, "", r#"{"message":"Not Found"}"#),
+            (409, "", r#"{"message":"This workflow is already running"}"#),
+            (
+                422,
+                "",
+                r#"{"message":"Unable to retry this workflow run"}"#,
+            ),
+            (400, "", r#"{"message":"Problems parsing JSON"}"#),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        for status in ["404", "409", "422"] {
+            let e = gh.rerun_failed_jobs(&repo, 1).await.unwrap_err();
+            assert!(e.is::<RerunRefused>(), "{e:#}");
+            assert!(e.to_string().contains(status), "{e:#}");
+        }
+        let e = gh.rerun_failed_jobs(&repo, 1).await.unwrap_err();
+        assert!(!e.is::<RerunRefused>(), "{e:#}");
     }
 
     #[tokio::test]

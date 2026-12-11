@@ -13,7 +13,7 @@ use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
 use mergepatrol_github::{
     BranchMerge, BranchRules, CheckListing, Checks, FailedJob, HeadRepository, JobFailure,
-    ListedCheckRun, ListedWorkflowRun, RepoOwner, StackRef,
+    ListedCheckRun, ListedWorkflowRun, RepoOwner, RerunRefused, StackRef,
 };
 use mergepatrol_store::{
     AgentTask, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord, ExitStats,
@@ -165,6 +165,9 @@ struct State {
     flaky: bool,
     /// Why GitHub refuses to run failed jobs again, if it does.
     rerun_refused: Option<String>,
+    /// How many requests to run failed jobs again fail on the way, as a 502 or a lost
+    /// connection does, before one goes through.
+    rerun_errors: u32,
     /// What ended the failed jobs: no step, as a lost runner does, or by default the `test`
     /// step.
     lost_runner: bool,
@@ -316,7 +319,11 @@ impl State {
     /// GitHub Actions runs the failed jobs of `run` again: a flaky one passes now.
     fn rerun(&mut self, run: u64) -> Result<()> {
         if let Some(why) = &self.rerun_refused {
-            bail!("{why}");
+            return Err(RerunRefused(why.clone()).into());
+        }
+        if self.rerun_errors > 0 {
+            self.rerun_errors -= 1;
+            bail!("POST /repos/o/r/actions/runs/{run}/rerun-failed-jobs: 502 Bad Gateway");
         }
         let sha = self.workflow_runs[run as usize - 1].clone();
         assert!(!self.reran.contains(&sha), "{sha} ran again twice");
@@ -4006,6 +4013,23 @@ async fn a_rerun_github_refuses_goes_on_to_the_fix() {
     assert_eq!(run.rebase.fixed(), [["ci"]]);
     let kinds = run.kinds(1);
     assert!(kinds.iter().any(|k| k == "rerun-failed"), "{kinds:?}");
+    assert_eq!(run.merged(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rerun_that_fails_on_the_way_is_tried_again_not_taken_for_a_refusal() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.rerun_errors = 1;
+    }));
+    assert!(run.try_tick().await.is_err());
+    assert_eq!(run.lane(), [(1, "Active".into())]);
+    run.tick().await;
+    assert!(run.rebase.fixed().is_empty(), "no fix is spent on it");
+    let kinds = run.kinds(1);
+    assert!(!kinds.iter().any(|k| k == "rerun-failed"), "{kinds:?}");
+    assert_eq!(run.gh.with(|s| s.reran.len()), 1);
     assert_eq!(run.merged(), [1]);
 }
 
