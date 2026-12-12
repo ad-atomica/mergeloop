@@ -854,16 +854,9 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
         let rules = gh.branch_rules(repo, &pr.base_ref_name).await?;
         let checks = gh.checks(repo, &pr.head_ref_oid).await?;
         // An optional status still pending, as a deploy preview, does not hold it.
-        let required_running = match rules.checks.is_empty() {
-            true => checks.by_name.values().any(|s| *s == CheckState::Pending),
-            false => rules
-                .checks
-                .iter()
-                .any(|n| checks.by_name.get(n) == Some(&CheckState::Pending)),
-        };
         if checks.by_name.is_empty()
             || checks.verdict(&rules.checks).0 == CheckState::Failed
-            || required_running
+            || checks.has_pending(&rules.checks)
         {
             continue;
         }

@@ -71,7 +71,7 @@ impl std::fmt::Display for JobFailure {
 /// The checks on one commit, by name. Check runs and commit statuses both count.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Checks {
-    pub by_name: BTreeMap<String, CheckState>,
+    pub by_name: BTreeMap<String, Vec<CheckState>>,
     /// The checks that passed without running: skipped, or neutral.
     #[serde(default)]
     pub skipped: BTreeSet<String>,
@@ -92,25 +92,23 @@ impl Checks {
     /// The verdict for `required`, with the checks that failed, or else those still pending. With
     /// no required checks, every check on the commit counts.
     pub fn verdict(&self, required: &[String]) -> (CheckState, Vec<String>) {
-        let relevant: Vec<(&String, CheckState)> = if required.is_empty() {
-            self.by_name.iter().map(|(n, s)| (n, *s)).collect()
-        } else {
-            required
-                .iter()
-                .map(|n| {
-                    (
-                        n,
-                        self.by_name.get(n).copied().unwrap_or(CheckState::Pending),
-                    )
-                })
-                .collect()
-        };
         let named = |state: CheckState| -> Vec<String> {
-            relevant
-                .iter()
-                .filter(|(_, s)| *s == state)
-                .map(|(n, _)| (*n).clone())
-                .collect()
+            if required.is_empty() {
+                self.by_name
+                    .iter()
+                    .filter(|(_, reports)| reports.contains(&state))
+                    .map(|(name, _)| name.clone())
+                    .collect()
+            } else {
+                required
+                    .iter()
+                    .filter(|name| match self.by_name.get(*name) {
+                        Some(reports) => reports.contains(&state),
+                        None => state == CheckState::Pending,
+                    })
+                    .cloned()
+                    .collect()
+            }
         };
         let (failed, pending) = (named(CheckState::Failed), named(CheckState::Pending));
         if !failed.is_empty() {
@@ -122,6 +120,14 @@ impl Checks {
         }
     }
 
+    /// Whether any reported check in `required` is pending, counting all names when empty.
+    pub fn has_pending(&self, required: &[String]) -> bool {
+        self.by_name.iter().any(|(name, reports)| {
+            reports.contains(&CheckState::Pending)
+                && (required.is_empty() || required.contains(name))
+        })
+    }
+
     /// The `required` checks that never reported on the commit, once no check that did is still
     /// running: CI is done, and does not run them, as when a PR renames one. Empty while any
     /// check runs, as a job that waits for another creates its check only when it starts, and
@@ -129,9 +135,7 @@ impl Checks {
     /// yet. Empty too while no check has reported at all: CI may not have started, as in an
     /// outage.
     pub fn unreported(&self, required: &[String]) -> Vec<String> {
-        if self.by_name.is_empty()
-            || self.workflows_running == Some(true)
-            || self.by_name.values().any(|s| *s == CheckState::Pending)
+        if self.by_name.is_empty() || self.workflows_running == Some(true) || self.has_pending(&[])
         {
             return Vec::new();
         }
@@ -278,7 +282,11 @@ impl Installation {
                 _ => CheckState::Pending,
             };
             if let Some(name) = run["name"].as_str() {
-                checks.by_name.insert(name.to_owned(), state);
+                checks
+                    .by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(state);
                 let first = workflow_run.filter(|w| w["run_attempt"] == 1);
                 if let (CheckState::Failed, Some(id)) =
                     (state, first.and_then(|w| w["id"].as_u64()))
@@ -301,7 +309,11 @@ impl Installation {
                 _ => CheckState::Pending,
             };
             if let Some(name) = s["context"].as_str() {
-                checks.by_name.insert(name.to_owned(), state);
+                checks
+                    .by_name
+                    .entry(name.to_owned())
+                    .or_default()
+                    .push(state);
             }
         }
 
@@ -874,7 +886,10 @@ mod tests {
 
     fn checks(list: &[(&str, CheckState)]) -> Checks {
         Checks {
-            by_name: list.iter().map(|(n, s)| ((*n).to_owned(), *s)).collect(),
+            by_name: list
+                .iter()
+                .map(|(n, s)| ((*n).to_owned(), vec![*s]))
+                .collect(),
             skipped: Default::default(),
             workflows_running: None,
             reruns: Default::default(),
@@ -1031,6 +1046,61 @@ mod tests {
             .collect();
         let body = format!(r#"{{"total_count":{total},"{key}":[{}]}}"#, items.join(","));
         Box::leak(body.into_boxed_str())
+    }
+
+    #[tokio::test]
+    async fn same_named_check_run_and_commit_status_both_count() {
+        let runs = r#"{"check_runs":[
+            {"name":"run fails","status":"completed","conclusion":"failure"},
+            {"name":"status fails","status":"completed","conclusion":"success"},
+            {"name":"run pending","status":"in_progress"},
+            {"name":"status pending","status":"completed","conclusion":"success"},
+            {"name":"both pass","status":"completed","conclusion":"success"}
+        ]}"#;
+        let statuses = r#"{"statuses":[
+            {"context":"run fails","state":"success"},
+            {"context":"status fails","state":"failure"},
+            {"context":"run pending","state":"success"},
+            {"context":"status pending","state":"pending"},
+            {"context":"both pass","state":"success"}
+        ]}"#;
+        let (gh, _) = crate::app::fake::serve(vec![(200, "", runs), (200, "", statuses)]).await;
+        let checks = gh
+            .checks(&RepoName::parse("o/r").unwrap(), "abc")
+            .await
+            .unwrap();
+        for required in [vec!["run fails".into(), "status fails".into()], vec![]] {
+            assert_eq!(
+                checks.verdict(&required),
+                (
+                    CheckState::Failed,
+                    vec!["run fails".into(), "status fails".into()]
+                )
+            );
+        }
+        let pending = vec!["run pending".into(), "status pending".into()];
+        assert_eq!(checks.verdict(&pending), (CheckState::Pending, pending));
+        assert_eq!(
+            checks.verdict(&["both pass".into()]),
+            (CheckState::Passed, vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pending_status_still_counts_while_its_same_named_run_is_failed() {
+        let runs =
+            r#"{"check_runs":[{"name":"build","status":"completed","conclusion":"failure"}]}"#;
+        let statuses = r#"{"statuses":[{"context":"build","state":"pending"}]}"#;
+        let (gh, _) = crate::app::fake::serve(vec![(200, "", runs), (200, "", statuses)]).await;
+        let checks = gh
+            .checks(&RepoName::parse("o/r").unwrap(), "abc")
+            .await
+            .unwrap();
+        assert_eq!(
+            checks.verdict(&[]),
+            (CheckState::Failed, vec!["build".into()])
+        );
+        assert!(checks.unreported(&["deploy".into()]).is_empty());
     }
 
     #[tokio::test]
@@ -1235,9 +1305,9 @@ mod tests {
         .await;
         let repo = RepoName::parse("o/r").unwrap();
         let checks = gh.checks(&repo, "abc").await.unwrap();
-        assert_eq!(checks.by_name["scan"], CheckState::Passed);
-        assert_eq!(checks.by_name["test"], CheckState::Failed);
-        assert_eq!(checks.by_name["lint"], CheckState::Passed);
+        assert_eq!(checks.by_name["scan"], [CheckState::Passed]);
+        assert_eq!(checks.by_name["test"], [CheckState::Failed]);
+        assert_eq!(checks.by_name["lint"], [CheckState::Passed]);
         assert_eq!(checks.reruns, BTreeMap::from([("test".to_owned(), 2)]));
     }
 
@@ -1318,9 +1388,9 @@ mod tests {
         let repo = RepoName::parse("o/r").unwrap();
         let checks = gh.checks(&repo, "abc").await.unwrap();
         assert_eq!(checks.reruns, BTreeMap::from([("test".to_owned(), 1)]));
-        assert_eq!(checks.by_name["lint"], CheckState::Failed);
-        assert_eq!(checks.by_name["e2e"], CheckState::Pending);
-        assert_eq!(checks.by_name["build"], CheckState::Passed);
+        assert_eq!(checks.by_name["lint"], [CheckState::Failed]);
+        assert_eq!(checks.by_name["e2e"], [CheckState::Pending]);
+        assert_eq!(checks.by_name["build"], [CheckState::Passed]);
 
         gh.rerun_failed_jobs(&repo, 1).await.unwrap();
         assert_eq!(
