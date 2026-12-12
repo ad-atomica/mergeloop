@@ -373,8 +373,7 @@ impl Caller {
     ) -> Result<u64, ApiError> {
         let id = self.repo(state, id, repo).await?;
         let token = self.github_token(state)?;
-        let key = (hash(&token), repo.clone());
-        // Only a yes is kept: one just made admin need not wait.
+        let key = (hash(&token), repo_key(repo));
         let admin = match state.seen.admins.get(&key) {
             Some(admin) => admin,
             None => match state
@@ -383,7 +382,14 @@ impl Caller {
                 .can_admin(&repo.to_string())
                 .await
             {
-                Ok(admin) => admin,
+                // Only a yes is kept, and only as GitHub said it: one just made admin need not
+                // wait, and a hit renews nothing, so a demoted admin loses admin in `SEEN_FOR`.
+                Ok(admin) => {
+                    if admin {
+                        state.seen.admins.put(key, true);
+                    }
+                    admin
+                }
                 Err(e) if e.is::<Revoked>() => return Err(self.revoked()),
                 Err(e) => return Err(e.into()),
             },
@@ -394,7 +400,6 @@ impl Caller {
                 format!("You need admin access to {repo} for this."),
             ));
         }
-        state.seen.admins.put(key, true);
         Ok(id)
     }
 
@@ -425,7 +430,7 @@ impl Caller {
             .await?
             .ok_or_else(|| ApiError::Status(StatusCode::CONFLICT, "No GitHub App yet.".into()))?;
         let token = self.github_token(state)?;
-        let key = (hash(&token), repo.clone());
+        let key = (hash(&token), repo_key(repo));
         if state.seen.reads.get(&key).is_none() {
             match state
                 .github
@@ -594,7 +599,7 @@ async fn token_works(state: &AppState, token: &str) -> Result<bool, ApiError> {
 /// Whether GitHub says `token`'s user may push to `repo`, as it said within `SEEN_FOR`.
 /// `Revoked` when GitHub does not take the token.
 async fn may_push(state: &AppState, token: &str, repo: &RepoName) -> anyhow::Result<bool> {
-    let key = (hash(token), repo.clone());
+    let key = (hash(token), repo_key(repo));
     if state.seen.writers.get(&key).is_some() {
         return Ok(true);
     }
@@ -627,13 +632,26 @@ async fn installation_of(
     creds: &AppCredentials,
     repo: &RepoName,
 ) -> Result<Option<u64>, ApiError> {
-    if let Some(id) = state.seen.installations.get(repo) {
-        return Ok(id);
+    let key = repo_key(repo);
+    if let Some(id) = state.seen.installations.get(&key) {
+        return Ok(Some(id));
     }
     let app = state.github.app(creds)?;
     let id = app.installation_for(repo).await?.map(|gh| gh.id);
-    state.seen.installations.put(repo.clone(), id);
+    // Only an installation is kept: a repo the App was just installed on need not wait.
+    if let Some(id) = id {
+        state.seen.installations.put(key, id);
+    }
     Ok(id)
+}
+
+/// `repo` as `Seen` keys it: GitHub's names ignore ASCII case, so `O/R` and `o/r` are one
+/// entry. ASCII only: Unicode lowering would make the Kelvin sign `K` one with `k`.
+fn repo_key(repo: &RepoName) -> RepoName {
+    RepoName {
+        owner: repo.owner.to_ascii_lowercase(),
+        name: repo.name.to_ascii_lowercase(),
+    }
 }
 
 /// How long what GitHub said of a token holds. A token revoked meanwhile still reads the queue
@@ -650,8 +668,8 @@ pub(crate) struct Seen {
     reads: Recent<(String, RepoName), ()>,
     /// The repos of each installation that each signed-in user's token can read.
     repos: Recent<(String, u64), Readable>,
-    /// The App's installation on each repo, or none.
-    installations: Recent<RepoName, Option<u64>>,
+    /// The App's installation on each repo that has one.
+    installations: Recent<RepoName, u64>,
     /// Whether each token's user administers a repo.
     admins: Recent<(String, RepoName), bool>,
     /// The repos each token's user may push to.
@@ -668,8 +686,10 @@ impl Seen {
     /// As if GitHub had said `token` works and reads `repo`, which has `installation`.
     pub(crate) fn assume(&self, token: &str, repo: &RepoName, installation: Option<u64>) {
         self.tokens.put(hash(token), ());
-        self.reads.put((hash(token), repo.clone()), ());
-        self.installations.put(repo.clone(), installation);
+        self.reads.put((hash(token), repo_key(repo)), ());
+        if let Some(id) = installation {
+            self.installations.put(repo_key(repo), id);
+        }
     }
 
     /// As if GitHub had said that `token`'s user reads `repos` of installation `id`, and no other.
@@ -680,7 +700,19 @@ impl Seen {
 
     /// As if GitHub had said whether `token`'s user administers `repo`.
     pub(crate) fn assume_admin(&self, token: &str, repo: &RepoName, admin: bool) {
-        self.admins.put((hash(token), repo.clone()), admin);
+        self.admins.put((hash(token), repo_key(repo)), admin);
+    }
+
+    /// Whether `token`'s user administers `repo`, as GitHub said within `SEEN_FOR`.
+    pub(crate) fn admin(&self, token: &str, repo: &RepoName) -> Option<bool> {
+        self.admins.get(&(hash(token), repo_key(repo)))
+    }
+
+    /// As if GitHub had said whether `token`'s user administers `repo` `by` earlier.
+    pub(crate) fn age_admin(&self, token: &str, repo: &RepoName, by: Duration) {
+        if let Some((at, _)) = self.admins.0.lock().get_mut(&(hash(token), repo_key(repo))) {
+            *at -= by;
+        }
     }
 }
 
@@ -1009,19 +1041,24 @@ pub(crate) async fn login_callback(
         .filter(|client| crate::oauth::redirect_allowed(&client.redirect_uri));
     let mut destination = "/".to_owned();
     let result = async {
-        if let Some(err) = q.error {
-            anyhow::bail!("GitHub sign-in failed: {err}");
-        }
-        let (Some(code), Some(token)) = (q.code, q.state) else {
-            anyhow::bail!("GitHub sign-in failed");
-        };
+        // The state first: any page can send a browser here, and only a sign-in this browser
+        // started may say why GitHub ended it.
         let started = read_cookie(&headers, OAUTH_COOKIE);
         let Some((started, verifier)) = started.as_deref().and_then(|v| v.split_once('.')) else {
             anyhow::bail!("this sign-in link expired, or started in another browser: try again");
         };
+        let Some(token) = q.state else {
+            anyhow::bail!("GitHub sign-in failed");
+        };
         if !constant_time_eq(started.as_bytes(), token.as_bytes()) {
             anyhow::bail!("this sign-in started in another browser: try again");
         }
+        if let Some(err) = q.error {
+            anyhow::bail!("GitHub sign-in failed: {err}");
+        }
+        let Some(code) = q.code else {
+            anyhow::bail!("GitHub sign-in failed");
+        };
         let creds = state
             .app_credentials()
             .await?
@@ -1372,15 +1409,20 @@ pub(crate) fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// The browser's cookie, or an MCP client's `Authorization: Bearer` header.
+/// The browser's cookie, or an MCP client's `Authorization: Bearer` header, which wins.
 pub(crate) fn session_token(headers: &HeaderMap) -> Option<String> {
+    bearer(headers).or_else(|| read_cookie(headers, SESSION_COOKIE))
+}
+
+/// The token in an `Authorization: Bearer` header, as a client that is no browser sends it.
+pub(crate) fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty())
-        .or_else(|| read_cookie(headers, SESSION_COOKIE))
 }
 
 /// Stores a new session and returns its token. A user session keeps their GitHub token.
@@ -1459,6 +1501,14 @@ fn error_redirect(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_repo_key_folds_ascii_case_only() {
+        let r = |s: &str| RepoName::parse(s).unwrap();
+        assert_eq!(repo_key(&r("O/R")), repo_key(&r("o/r")));
+        // The Kelvin sign lowers to `k` in Unicode, but GitHub has no such name.
+        assert_ne!(repo_key(&r("o/\u{212A}")), repo_key(&r("o/k")));
+    }
 
     #[tokio::test]
     async fn install_return_keeps_the_new_workspace() {

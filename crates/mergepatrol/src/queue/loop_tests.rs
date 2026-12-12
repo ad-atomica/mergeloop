@@ -12,8 +12,8 @@ use mergepatrol_core::{
 use mergepatrol_executor::LocalExecutor;
 use mergepatrol_executor::proxy::Upstreams;
 use mergepatrol_github::{
-    BranchMerge, BranchRules, CheckListing, Checks, FailedJob, HeadRepository, JobFailure,
-    ListedCheckRun, ListedWorkflowRun, RepoOwner, StackRef,
+    BranchMerge, BranchRules, CheckListing, Checks, DeleteRefused, FailedJob, HeadRepository,
+    JobFailure, ListedCheckRun, ListedWorkflowRun, RepoOwner, RerunRefused, StackRef,
 };
 use mergepatrol_store::{
     AgentTask, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord, ExitStats,
@@ -103,6 +103,8 @@ struct State {
     /// The titles of the draft PRs opened, and the branches deleted.
     drafts: Vec<String>,
     deleted: Vec<String>,
+    /// GitHub refuses to delete a branch that is there, as a ruleset does.
+    delete_refused: bool,
     /// Each draft PR's labels, by its number.
     draft_labels: HashMap<PrNumber, Vec<String>>,
     /// The branch each draft PR heads, in the order they opened.
@@ -165,6 +167,9 @@ struct State {
     flaky: bool,
     /// Why GitHub refuses to run failed jobs again, if it does.
     rerun_refused: Option<String>,
+    /// How many requests to run failed jobs again fail on the way, as a 502 or a lost
+    /// connection does, before one goes through.
+    rerun_errors: u32,
     /// What ended the failed jobs: no step, as a lost runner does, or by default the `test`
     /// step.
     lost_runner: bool,
@@ -316,7 +321,11 @@ impl State {
     /// GitHub Actions runs the failed jobs of `run` again: a flaky one passes now.
     fn rerun(&mut self, run: u64) -> Result<()> {
         if let Some(why) = &self.rerun_refused {
-            bail!("{why}");
+            return Err(RerunRefused(why.clone()).into());
+        }
+        if self.rerun_errors > 0 {
+            self.rerun_errors -= 1;
+            bail!("POST /repos/o/r/actions/runs/{run}/rerun-failed-jobs: 502 Bad Gateway");
         }
         let sha = self.workflow_runs[run as usize - 1].clone();
         assert!(!self.reran.contains(&sha), "{sha} ran again twice");
@@ -795,6 +804,9 @@ impl GitHub for Fake {
 
     async fn delete_branch(&self, _: &RepoName, branch: &str) -> Result<()> {
         let mut s = self.state.lock().unwrap();
+        if s.delete_refused && s.branches.contains_key(branch) {
+            return Err(DeleteRefused(format!("{branch}: Cannot delete this branch")).into());
+        }
         if s.branches.remove(branch).is_some() {
             s.deleted.push(branch.into());
         }
@@ -4010,6 +4022,23 @@ async fn a_rerun_github_refuses_goes_on_to_the_fix() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_rerun_that_fails_on_the_way_is_tried_again_not_taken_for_a_refusal() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        failing_job(s);
+        s.flaky = true;
+        s.rerun_errors = 1;
+    }));
+    assert!(run.try_tick().await.is_err());
+    assert_eq!(run.lane(), [(1, "Active".into())]);
+    run.tick().await;
+    assert!(run.rebase.fixed().is_empty(), "no fix is spent on it");
+    let kinds = run.kinds(1);
+    assert!(!kinds.iter().any(|k| k == "rerun-failed"), "{kinds:?}");
+    assert_eq!(run.gh.with(|s| s.reran.len()), 1);
+    assert_eq!(run.merged(), [1]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_failed_job_runs_again_off_the_lane_before_a_fix() {
     let run = prep_run(failing_job);
     run.tick().await;
@@ -4769,6 +4798,24 @@ async fn a_batch_pr_runs_its_checks_with_the_labels_its_prs_carry() {
         Some(&(head.clone(), vec!["breaking-api".into()]))
     );
     assert!(runs[..runs.len() - 1].iter().all(|(sha, _)| *sha != head));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_branch_github_will_not_delete_is_left_and_the_lane_goes_on() {
+    let run = Run::batching(Fake::new(|s| {
+        prs(&[1, 2])(s);
+        s.delete_refused = true;
+    }));
+    assert!(matches!(run.tick().await, Ran::Job));
+    assert_eq!(run.merged(), [1, 2]);
+    assert!(run.gh.with(|s| s.deleted.is_empty()));
+    // The lane is free for the next batch.
+    run.gh.with_mut(|s| {
+        s.add_pr(3);
+        s.add_pr(4);
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2, 3, 4]);
 }
 
 #[tokio::test(start_paused = true)]

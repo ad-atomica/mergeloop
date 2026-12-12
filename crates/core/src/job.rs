@@ -344,9 +344,9 @@ impl Job {
                 self.with(P::AwaitingChecks { head, base })
             }
             // The branch was behind the trunk, so the job rebased it where a fix was to go: that
-            // spent no fix.
+            // spent no fix. Never below none, which a job built or stored in `Fixing` can have.
             (P::Fixing { .. }, E::Rebased { head, base }) => Job {
-                fixes: self.fixes - 1,
+                fixes: self.fixes.saturating_sub(1),
                 ..self
             }
             .with(P::AwaitingChecks { head, base }),
@@ -537,6 +537,27 @@ mod tests {
                 base: "b2".into()
             }
         );
+    }
+
+    #[test]
+    fn a_rebase_in_fixing_with_no_fix_spent_leaves_none_spent() {
+        // `failed` spends a fix on the way into `Fixing`, so this is a job built or stored so.
+        let job = Job {
+            phase: Phase::Fixing {
+                head: "h".into(),
+                base: "b".into(),
+                failed: vec!["ci".into()],
+            },
+            ..Job::start(7, 2)
+        };
+        let Transition::Continue(rebased) = job.step(Event::Rebased {
+            head: "h2".into(),
+            base: "b2".into(),
+        }) else {
+            panic!()
+        };
+        assert_eq!(rebased.fixes, 0);
+        assert!(rebased.can_fix());
     }
 
     #[test]

@@ -433,6 +433,7 @@ impl RepoSettings {
         let Some(yaml) = file else {
             return Ok(defaults.clone());
         };
+        let yaml = unmarked(yaml);
         let config: Option<RepoConfig> =
             serde_yaml::from_str(yaml).map_err(|e| format!("{path}: {e}"))?;
         let config = config.unwrap_or_default();
@@ -602,7 +603,8 @@ impl RepoSettings {
     /// Whether `to_yaml` would lose a comment of `file`, other than the header it writes itself.
     pub fn loses_comments_of(&self, file: &str, defaults: &RepoSettings) -> bool {
         let written = self.to_yaml(defaults);
-        file.lines()
+        unmarked(file)
+            .lines()
             .filter(|l| l.contains('#') && !l.ends_with(HEADER_END))
             .any(|l| !written.lines().any(|w| w == l))
     }
@@ -616,10 +618,17 @@ impl RepoSettings {
     }
 }
 
+/// `file` without the byte order mark an editor may start it with. With one, `serde_yaml` reads a
+/// file of more than one line as two documents, and refuses it; and its first line is not the
+/// line `to_yaml` writes.
+fn unmarked(file: &str) -> &str {
+    file.strip_prefix('\u{feff}').unwrap_or(file)
+}
+
 /// The lines of a file that set something: neither blank, a comment, nor the version, which only
 /// an empty file leaves out.
 fn settings_lines(file: &str) -> impl Iterator<Item = &str> {
-    file.lines().filter(|l| {
+    unmarked(file).lines().filter(|l| {
         let l = l.trim();
         !l.is_empty() && !l.starts_with('#') && l != "version: 1"
     })
@@ -654,6 +663,28 @@ mod tests {
         assert!(s.queues("release", "main"));
         assert!(!s.queues("feat/a", "main"));
         assert!(!defaults().queues("release", "main"));
+    }
+
+    #[test]
+    fn a_file_that_starts_with_a_byte_order_mark_reads_as_without_one() {
+        let file = "version: 1\nbranches: [release]\n";
+        let marked = format!("\u{feff}{file}");
+        let s = RepoSettings::from_file(Some(&marked), &defaults());
+        assert_eq!(s, RepoSettings::from_file(Some(file), &defaults()));
+
+        // Nor does the mark make a file its settings are written in read as out of date.
+        let d = defaults();
+        let s = s.unwrap();
+        let written = s.to_yaml(&d);
+        let marked = format!("\u{feff}{written}");
+        assert!(s.written_in(&marked, &d));
+
+        // Nor read a first line with a `#` in a value as a comment the rewrite would lose.
+        let s = RepoSettings::from_file(Some("label: merge#q\n"), &d).unwrap();
+        let written = s.to_yaml(&d);
+        let line = written.lines().find(|l| l.starts_with("label:")).unwrap();
+        assert!(line.contains('#'), "{line}");
+        assert!(!s.loses_comments_of(&format!("\u{feff}{line}\n"), &d));
     }
 
     #[test]

@@ -25,8 +25,8 @@ use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_P
 use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
 use mergepatrol_git::{Git, cache_path};
 use mergepatrol_github::{
-    App, AppCredentials, BranchMerge, BranchMove, CheckState, FailedJob, Installation,
-    MergeOutcome, PullRequest, RateLimited, RepoSnapshot,
+    App, AppCredentials, BranchMerge, BranchMove, CheckState, DeleteRefused, FailedJob,
+    Installation, MergeOutcome, PullRequest, RateLimited, RepoSnapshot, RerunRefused,
 };
 use mergepatrol_store::{AgentTask, Change, GITHUB_APP, LaneKey, PgStore, Scope, Store, Vault};
 use parking_lot::Mutex;
@@ -1328,7 +1328,7 @@ async fn tick_lane(
             run_batch(ctx, &settings, gh, &key, &snap, &mut lane, batch).await?;
             return Ok(Ran::Job);
         }
-        gh.delete_branch(repo, &branch).await?;
+        clean_up(gh, repo, &branch).await?;
         lane.stop();
         ctx.store.save_lane(&key, &lane).await?;
     }
@@ -1956,7 +1956,7 @@ async fn fork_pin(
 pub(crate) async fn webhooks(ctx: &Ctx) -> Result<bool> {
     let secret = app_credentials(ctx)
         .await?
-        .is_some_and(|app| app.webhook_secret.is_some());
+        .is_some_and(|app| app.webhook_secret().is_some());
     Ok(secret && ctx.config.public_url.starts_with("https://"))
 }
 
@@ -2679,7 +2679,7 @@ async fn build_batch(
         }
     }
     if steps.len() < 2 {
-        gh.delete_branch(repo, &branch).await?;
+        clean_up(gh, repo, &branch).await?;
         lane.batch_branch = None;
         ctx.store.save_lane(key, lane).await?;
         return Ok(None);
@@ -2736,6 +2736,19 @@ enum Tested {
     Stale(String),
 }
 
+/// Deletes a branch MergeLoop is done with. One GitHub will not delete, as a ruleset says, stays
+/// where it is, with any draft PR it heads, and a warning: it is no reason to hold up the lane.
+/// Any other failure may pass next time, and is the caller's.
+async fn clean_up(gh: &dyn GitHub, repo: &RepoName, branch: &str) -> Result<()> {
+    match gh.delete_branch(repo, branch).await {
+        Err(e) if e.is::<DeleteRefused>() => {
+            tracing::warn!(repo = %repo, branch, error = %format!("{e:#}"), "left a branch GitHub will not delete");
+            Ok(())
+        }
+        deleted => deleted,
+    }
+}
+
 /// Puts a batch through CI on a draft PR. When it passes, merges its units in order, each only
 /// while the trunk comes out as the tree the batch tested. The units it does not finish go back
 /// to their places.
@@ -2763,7 +2776,7 @@ async fn run_batch(
     }
     ctx.job_errors.clear(key, first);
     // Deleting the branch closes the draft PR.
-    gh.delete_branch(repo, &batch.branch).await?;
+    clean_up(gh, repo, &batch.branch).await?;
     lane.stop();
     ctx.store.save_lane(key, lane).await?;
     result
@@ -3129,8 +3142,11 @@ pub(crate) async fn rerun_failed(
             Ok(failed) => jobs.extend(failed),
             Err(e) => tracing::warn!(%repo, run, "reading the failed jobs: {e:#}"),
         }
-        if let Err(e) = gh.rerun_failed_jobs(repo, sha, *run).await {
-            return Ok(Event::RerunFailed(format!("{e:#}")));
+        // Only a refusal stands: a failure on the way, as a 502, is the job's to try again.
+        match gh.rerun_failed_jobs(repo, sha, *run).await {
+            Ok(()) => {}
+            Err(e) if e.is::<RerunRefused>() => return Ok(Event::RerunFailed(format!("{e:#}"))),
+            Err(e) => return Err(e),
         }
     }
     if !jobs.is_empty() {
@@ -4473,8 +4489,7 @@ impl JobSandbox<'_> {
             merged,
         } = done;
         for i in &moved {
-            gh.delete_branch(&key.repo, &restack_branch(&unit.layers[*i]))
-                .await?;
+            clean_up(gh, &key.repo, &restack_branch(&unit.layers[*i])).await?;
         }
         if let Err(e) = result {
             // Not the PR's failure: the caller runs it again, as for any error outside the PR.

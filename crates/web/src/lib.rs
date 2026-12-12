@@ -138,7 +138,102 @@ fn state(
 }
 
 fn serve(state: AppState) -> Router {
-    routes::router().fallback(ui::serve).with_state(state)
+    routes::router()
+        .fallback(ui::serve)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            same_origin,
+        ))
+        .layer(axum::middleware::from_fn(no_store))
+        .with_state(state)
+}
+
+/// Where callers that are no browser post, which read no cookie: GitHub's and Stripe's webhooks,
+/// which they sign, and an MCP client's registration and its trade of a code for a token.
+const NOT_FROM_BROWSERS: [&str; 3] = ["/webhooks/", "/oauth/register", "/oauth/token"];
+
+/// A request a cookie authenticates must come from MergeLoop's own pages, but for a read. Its
+/// cookies are `SameSite=Lax`, which a page on a sibling subdomain or another port of the same
+/// site passes, so such a page could post as the signed-in user. A browser says where a request
+/// comes from: its `Origin` must be the public URL's, or its `Sec-Fetch-Site` `same-origin`.
+/// Anything else is refused before it is routed. A bearer token is no browser's, and wins over
+/// the cookie: a page cannot send one to another origin, as this server answers no CORS.
+async fn same_origin(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let headers = req.headers();
+    let read = matches!(
+        *req.method(),
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    let cookie = headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .any(|v| !v.as_bytes().trim_ascii().is_empty());
+    let path = req.uri().path();
+    if read
+        || !cookie
+        || auth::bearer(headers).is_some()
+        || NOT_FROM_BROWSERS.iter().any(|p| path.starts_with(p))
+    {
+        return next.run(req).await;
+    }
+    let sent_from = headers
+        .get(axum::http::header::ORIGIN)
+        .map(|v| v.as_bytes());
+    let from_here = sent_from
+        .zip(origin(&state.public_url))
+        .is_some_and(|(sent, ours)| sent.eq_ignore_ascii_case(ours.as_bytes()))
+        || headers.get("sec-fetch-site").map(|v| v.as_bytes()) == Some(b"same-origin");
+    if !from_here {
+        return ApiError::Status(
+            StatusCode::FORBIDDEN,
+            "This request came from another site: send it from MergeLoop's own pages.".into(),
+        )
+        .into_response();
+    }
+    next.run(req).await
+}
+
+/// The origin of `url`, as a browser writes it in `Origin`: its scheme and host in lower case, and
+/// its port unless it is the scheme's own.
+fn origin(url: &str) -> Option<String> {
+    let uri: axum::http::Uri = url.parse().ok()?;
+    let scheme = uri.scheme_str()?.to_ascii_lowercase();
+    let host = uri.host()?.to_ascii_lowercase();
+    let own = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => 0,
+    };
+    Some(match uri.port_u16().filter(|p| *p != own) {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    })
+}
+
+/// Where every answer is someone's own: their session, workspace, sign-in or setup.
+const PRIVATE: [&str; 5] = [
+    "/api/session",
+    "/api/w/",
+    "/api/setup/",
+    "/auth/",
+    "/setup/",
+];
+
+/// `Cache-Control: no-store` on every answer under `PRIVATE`, whichever route or refusal gave it.
+async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let private = PRIVATE.iter().any(|p| req.uri().path().starts_with(p));
+    let mut res = next.run(req).await;
+    if private {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    res
 }
 
 enum ApiError {
@@ -256,8 +351,12 @@ mod tests {
     mod allowed_org;
     mod build_lane;
     mod consent;
+    mod cross_site;
 
     const KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+    /// The public URL of `web_config`, as a browser on the dashboard sends it in `Origin`.
+    const DASHBOARD: &str = "http://localhost:8080";
 
     fn now() -> i64 {
         std::time::SystemTime::now()
@@ -472,6 +571,67 @@ mod tests {
         assert!(back.contains("another%20browser"), "{back}");
     }
 
+    #[sqlx::test(migrations = false)]
+    async fn nothing_private_is_kept_by_a_cache(pool: PgPool) {
+        let (router, cookie) = signed_in(pool).await;
+        let get = |path: &str, cookie: Option<&str>| {
+            let mut req = Request::get(path);
+            if let Some(c) = cookie {
+                req = req.header("cookie", c);
+            }
+            req.body(Body::empty()).unwrap()
+        };
+        // Answered, refused, and asked of no route: each is someone's own.
+        for (path, cookie) in [
+            ("/api/session", Some(cookie.as_str())),
+            ("/api/w/1/repos", Some(cookie.as_str())),
+            ("/api/w/1/repos", None),
+            ("/auth/logout", None),
+            ("/setup/nothing-here", None),
+        ] {
+            let res = send(&router, get(path, cookie)).await;
+            assert_eq!(res.headers()["cache-control"], "no-store", "{path}");
+        }
+        let health = send(&router, get("/api/health", None)).await;
+        assert!(health.headers().get("cache-control").is_none());
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_callback_says_nothing_of_an_error_before_its_state_is_checked(pool: PgPool) {
+        // Any page can send a browser here: its words must not reach MergeLoop's own page.
+        let (router, _) = with_app(pool, Some(app(None)), Arc::default()).await;
+        let res = send(
+            &router,
+            Request::get("/auth/callback?error=Call%20us%20at%20555")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (back, _) = redirect(&res);
+        assert!(back.starts_with("/?error="), "{back}");
+        assert!(!back.contains("555"), "{back}");
+
+        // A sign-in this browser started still says why GitHub ended it.
+        let res = send(
+            &router,
+            Request::get("/auth/login").body(Body::empty()).unwrap(),
+        )
+        .await;
+        let (to_github, cookies) = redirect(&res);
+        let state = query_param(&to_github, "state");
+        let oauth = cookies.iter().find(|c| c.starts_with("mp_oauth=")).unwrap();
+        let res = send(
+            &router,
+            Request::get(format!("/auth/callback?error=access_denied&state={state}"))
+                .header("cookie", oauth.as_str())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        let (back, _) = redirect(&res);
+        assert!(back.contains("access_denied"), "{back}");
+    }
+
     /// A store and vault on the router's database, as the router sees them.
     async fn store_and_vault(pool: PgPool) -> (Arc<dyn Store>, Vault) {
         let store: Arc<dyn Store> = Arc::new(PgStore::migrate(pool).await.unwrap());
@@ -570,6 +730,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/w/{workspace}/repos/acme/app/pulls/7/queue"))
                 .header("cookie", cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"priority":true}"#))
                 .unwrap();
@@ -690,6 +851,7 @@ mod tests {
         let req = Request::post("/mcp")
             .header("content-type", "application/json")
             .header("cookie", "mp_session=old")
+            .header("origin", DASHBOARD)
             .body(Body::from(ping.to_string()))
             .unwrap();
         assert_eq!(send(&router, req).await.status(), StatusCode::UNAUTHORIZED);
@@ -834,6 +996,7 @@ mod tests {
                 let mut req = Request::builder()
                     .method(route.method.clone())
                     .uri(&path)
+                    .header("origin", DASHBOARD)
                     .header("content-type", "application/json");
                 if let Some((name, value)) = auth {
                     req = req.header(name, value);
@@ -1106,6 +1269,7 @@ mod tests {
             .unwrap();
         let start = Request::post("/api/setup/manifest")
             .header("cookie", "mp_session=setup")
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(Body::from(r#"{"owner":"acme","organization":true}"#))
             .unwrap();
@@ -1259,7 +1423,9 @@ mod tests {
             "/api/w/1/repos/o/secret/update",
             "/api/w/1/repos/o/secret/skill",
         ] {
-            let req = Request::post(path).header("cookie", &cookie);
+            let req = Request::post(path)
+                .header("cookie", &cookie)
+                .header("origin", DASHBOARD);
             let res = send(&router, req.body(Body::empty()).unwrap()).await;
             assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
         }
@@ -1310,6 +1476,7 @@ mod tests {
             .method(method)
             .uri(path)
             .header("cookie", cookie)
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(match body {
                 Some(b) => Body::from(b.to_string()),
@@ -1484,6 +1651,7 @@ mod tests {
         let put = |path: &str| {
             Request::put(path)
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"enabled":true}"#))
                 .unwrap()
@@ -1916,6 +2084,19 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
+    async fn an_empty_webhook_secret_is_none(pool: PgPool) {
+        // An HMAC under the empty key is one anybody can make.
+        let woken = Arc::new(Woken::default());
+        let (router, _) = with_app(pool, Some(app(Some(""))), woken.clone()).await;
+        let signature = webhook::sign("", DELIVERY.as_bytes());
+        assert_eq!(
+            deliver(&router, DELIVERY, &signature).await,
+            StatusCode::NOT_FOUND
+        );
+        assert!(woken.0.lock().is_empty());
+    }
+
+    #[sqlx::test(migrations = false)]
     async fn a_workspace_signs_in_to_chatgpt(pool: PgPool) {
         let issuer = mergepatrol_resolver::testing::issuer().await;
         let config = WebConfig {
@@ -1928,6 +2109,7 @@ mod tests {
                 .method(method)
                 .uri(format!("/api/w/1/settings/chatgpt{path}"))
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .body(Body::empty())
                 .unwrap()
         };
@@ -1984,6 +2166,7 @@ mod tests {
                 .method("PUT")
                 .uri("/api/w/1/settings/api-keys/openai")
                 .header("cookie", &cookie)
+                .header("origin", DASHBOARD)
                 .header("content-type", "application/json")
                 .body(Body::from(serde_json::json!({ "value": key }).to_string()))
                 .unwrap()
@@ -2017,6 +2200,12 @@ mod tests {
     /// said that token, and `ghp_y`, read `o/r` (installation 1) and `o/off` (no installation),
     /// and that `ghp_y`'s user administers `o/r`. `ghp_z` reads `o/r` too, without admin.
     async fn v1_router(pool: PgPool) -> (Router, Arc<dyn Store>) {
+        let (state, store) = v1_state(pool).await;
+        (serve(state), store)
+    }
+
+    /// The state `v1_router` serves.
+    async fn v1_state(pool: PgPool) -> (AppState, Arc<dyn Store>) {
         let pg = Arc::new(PgStore::migrate(pool).await.unwrap());
         let store: Arc<dyn Store> = pg.clone();
         let vault = Vault::new(store.clone(), KEY).unwrap();
@@ -2026,7 +2215,9 @@ mod tests {
         };
         old_session(&*store, &vault, now() - 60, Some(live)).await;
         let config = web_config(Some(app(None)), Arc::default());
-        let state = state(store.clone(), pg, Arc::new(vault), config);
+        let mut state = state(store.clone(), pg, Arc::new(vault), config);
+        // `o/off` has no installation: the App asks, and GitHub says so.
+        state.github = fake::github(|_| (404, "{}".into())).await;
         state.seen.assume_repos("ghu_x", 1, &READABLE);
         for token in ["ghu_x", "ghp_y"] {
             let r = |name: &str| RepoName::parse(name).unwrap();
@@ -2037,7 +2228,7 @@ mod tests {
         state.seen.assume_admin("ghp_y", &r, true);
         state.seen.assume("ghp_z", &r, Some(1));
         state.seen.assume_admin("ghp_z", &r, false);
-        (serve(state), store)
+        (state, store)
     }
 
     async fn v1_get(router: &Router, path: &str, headers: &[(&str, &str)]) -> Response {
@@ -2311,6 +2502,63 @@ mod tests {
         assert_eq!(queued["needs"], "wait");
     }
 
+    /// A GitHub on which the signed-in user reads `o/new`, whose App installation is there once
+    /// `installed` is set; and how often the App asked whether it is, in any case.
+    async fn installed_when(
+        installed: Arc<std::sync::atomic::AtomicBool>,
+    ) -> (GitHub, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::Ordering;
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::default());
+        let counted = asked.clone();
+        let github = fake::github(move |call| match call.path.to_lowercase().as_str() {
+            "/repos/o/new" => (200, "{}".into()),
+            "/repos/o/new/installation" => {
+                counted.fetch_add(1, Ordering::SeqCst);
+                match installed.load(Ordering::SeqCst) {
+                    true => (200, r#"{"id":1}"#.into()),
+                    false => (404, "{}".into()),
+                }
+            }
+            _ => (404, "{}".into()),
+        })
+        .await;
+        (github, asked)
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_repo_the_app_was_just_installed_on_is_not_refused_meanwhile(pool: PgPool) {
+        use std::sync::atomic::Ordering;
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (github, _) = installed_when(installed.clone()).await;
+        let (router, cookie) = with_github(pool, github).await;
+        let installed_now = || async {
+            let res = v1_get(
+                &router,
+                "/api/v1/repos/o/new/pulls/1",
+                &[("cookie", &cookie)],
+            )
+            .await;
+            assert_eq!(res.status(), StatusCode::OK);
+            json_of(res).await["mergeloop"]["installed"].clone()
+        };
+        assert_eq!(installed_now().await, false);
+        installed.store(true, Ordering::SeqCst);
+        assert_eq!(installed_now().await, true);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_repo_named_in_another_case_is_asked_of_github_once(pool: PgPool) {
+        use std::sync::atomic::Ordering;
+        let installed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (github, asked) = installed_when(installed).await;
+        let (router, cookie) = with_github(pool, github).await;
+        for path in ["/api/v1/repos/o/new/pulls/1", "/api/v1/repos/O/New/pulls/1"] {
+            let res = v1_get(&router, path, &[("cookie", &cookie)]).await;
+            assert_eq!(res.status(), StatusCode::OK);
+        }
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
+
     #[sqlx::test(migrations = false)]
     async fn v1_says_whether_a_repo_uses_mergeloop(pool: PgPool) {
         let (router, store) = v1_router(pool).await;
@@ -2432,6 +2680,27 @@ mod tests {
             v1_get(&router, bad, &[BEARER]).await.status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn an_admins_yes_lasts_from_when_github_said_it_not_from_its_last_use(pool: PgPool) {
+        // A demoted admin loses admin once GitHub's yes is `SEEN_FOR` old, however often they
+        // call meanwhile.
+        let (state, _) = v1_state(pool).await;
+        let seen = state.seen.clone();
+        let router = serve(state);
+        let repo = RepoName::parse("o/r").unwrap();
+        let secs = std::time::Duration::from_secs;
+        // `SEEN_FOR`, less a second.
+        seen.age_admin("ghp_y", &repo, secs(299));
+        let req = Request::put("/api/w/1/repos/o/r")
+            .header("authorization", "Bearer ghp_y")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"enabled":true}"#))
+            .unwrap();
+        assert_eq!(send(&router, req).await.status(), StatusCode::NO_CONTENT);
+        seen.age_admin("ghp_y", &repo, secs(2));
+        assert_eq!(seen.admin("ghp_y", &repo), None);
     }
 
     #[sqlx::test(migrations = false)]
@@ -2720,6 +2989,7 @@ mod tests {
             .method(method)
             .uri(path)
             .header(header.0, header.1)
+            .header("origin", DASHBOARD)
             .header("content-type", "application/json")
             .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
             .unwrap();
@@ -2899,6 +3169,7 @@ mod tests {
             let path = format!("/api/w/1/repos/o/r/pulls/{number}/agent-review/retry");
             let req = Request::post(path)
                 .header(auth.0, auth.1)
+                .header("origin", DASHBOARD)
                 .body(Body::empty());
             send(&router, req.unwrap())
         };

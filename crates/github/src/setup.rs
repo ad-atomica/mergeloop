@@ -33,6 +33,12 @@ impl AppCredentials {
     pub fn install_url(&self) -> String {
         format!("{}/installations/new", self.html_url)
     }
+
+    /// The secret GitHub signs webhooks with. An empty one is none: GitHub signs nothing
+    /// without a secret, and an HMAC under the empty key is one anybody can make.
+    pub fn webhook_secret(&self) -> Option<&str> {
+        self.webhook_secret.as_deref().filter(|s| !s.is_empty())
+    }
 }
 
 /// The webhook events that wake a repo's queue: its PRs, reviews, checks, and trunk moves. And
@@ -600,6 +606,23 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn an_empty_webhook_secret_is_none() {
+        let app = |secret: Option<&str>| AppCredentials {
+            id: 1,
+            slug: "s".into(),
+            client_id: "c".into(),
+            client_secret: "cs".into(),
+            webhook_secret: secret.map(str::to_owned),
+            pem: String::new(),
+            owner: "o".into(),
+            html_url: "https://github.com/apps/s".into(),
+        };
+        assert_eq!(app(Some("whsec")).webhook_secret(), Some("whsec"));
+        assert_eq!(app(Some("")).webhook_secret(), None);
+        assert_eq!(app(None).webhook_secret(), None);
+    }
 
     #[test]
     fn reads_an_expiring_token_and_a_lasting_one() {

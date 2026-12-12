@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 
 use mergepatrol_core::{Hold, LabelSpec, Labels, Person, PrNumber, PrSummary, RepoName, Review};
 
-use crate::Installation;
 use crate::app::AsUser;
 use crate::codeowners::{self, CodeOwners};
 use crate::setup::Verdict;
+use crate::{Installation, percent_encode, ref_path};
 
 /// Marks the one comment per PR that MergeLoop keeps up to date.
 const STICKY_MARKER: &str = "<!-- mergeloop:status -->";
@@ -346,6 +346,29 @@ pub struct TreeEntry {
     pub kind: &'static str,
     /// `None` deletes the path.
     pub sha: Option<String>,
+}
+
+/// GitHub will not delete a ref, as a ruleset or a branch protection says: sending the request
+/// again would not change that.
+#[derive(Debug)]
+pub struct DeleteRefused(pub String);
+
+impl std::fmt::Display for DeleteRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "GitHub refused to delete {}", self.0)
+    }
+}
+
+impl std::error::Error for DeleteRefused {}
+
+/// Whether a delete's answer says the ref is not there: a 404, or a 422 that says it does not
+/// exist. Any other 422, such as a ruleset's or a branch protection's refusal, is a failure.
+fn ref_gone(res: &crate::app::Response) -> bool {
+    res.status == StatusCode::NOT_FOUND
+        || (res.status == StatusCode::UNPROCESSABLE_ENTITY
+            && res.body["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("does not exist")))
 }
 
 /// Whether GitHub gave up on a request for taking too long, which it answers as a 422 that
@@ -803,7 +826,7 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/git/ref/heads/{branch}"),
+                &format!("/repos/{repo}/git/ref/heads/{}", ref_path(branch)),
                 None,
             )
             .await?;
@@ -828,7 +851,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -842,7 +869,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -855,7 +886,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -873,7 +908,11 @@ impl Installation {
         let r: Value = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/compare/{base}...{head}"),
+                &format!(
+                    "/repos/{repo}/compare/{}...{}",
+                    ref_path(base),
+                    ref_path(head)
+                ),
                 None,
             )
             .await?;
@@ -939,21 +978,22 @@ impl Installation {
         Ok(())
     }
 
-    /// Deletes the full ref `name`, if it is there.
+    /// Deletes the full ref `name`, if it is there. A [`DeleteRefused`] when GitHub will not.
     pub async fn delete_ref(&self, repo: &RepoName, name: &str) -> Result<()> {
         let name = name.strip_prefix("refs/").context("a full ref")?;
         let res = self
             .request(
                 Method::DELETE,
-                &format!("/repos/{repo}/git/refs/{name}"),
+                &format!("/repos/{repo}/git/refs/{}", ref_path(name)),
                 None,
             )
             .await?;
-        if !res.status.is_success()
-            && res.status != StatusCode::NOT_FOUND
-            && res.status != StatusCode::UNPROCESSABLE_ENTITY
-        {
-            anyhow::bail!("delete ref {name}: {} {}", res.status, res.body);
+        if !res.status.is_success() && !ref_gone(&res) {
+            let why = format!("{name}: {} {}", res.status, res.body);
+            if res.status.is_client_error() {
+                return Err(DeleteRefused(why).into());
+            }
+            anyhow::bail!("delete ref {why}");
         }
         Ok(())
     }
@@ -1087,30 +1127,17 @@ impl Installation {
         let _: Value = self
             .rest(
                 Method::PATCH,
-                &format!("/repos/{repo}/git/refs/heads/{branch}"),
+                &format!("/repos/{repo}/git/refs/heads/{}", ref_path(branch)),
                 Some(json!({ "sha": sha, "force": false })),
             )
             .await?;
         Ok(())
     }
 
-    /// Deletes `branch`, if it is there. GitHub closes the PRs it heads.
+    /// Deletes `branch`, if it is there. GitHub closes the PRs it heads. A [`DeleteRefused`] when
+    /// GitHub will not.
     pub async fn delete_branch(&self, repo: &RepoName, branch: &str) -> Result<()> {
-        let res = self
-            .request(
-                Method::DELETE,
-                &format!("/repos/{repo}/git/refs/heads/{branch}"),
-                None,
-            )
-            .await?;
-        // 422: the ref does not exist.
-        if !res.status.is_success()
-            && res.status != StatusCode::NOT_FOUND
-            && res.status != StatusCode::UNPROCESSABLE_ENTITY
-        {
-            anyhow::bail!("delete branch {branch}: {} {}", res.status, res.body);
-        }
-        Ok(())
+        self.delete_ref(repo, &format!("refs/heads/{branch}")).await
     }
 
     /// Merges `head` into `branch` on GitHub, with a merge commit. `None` when they conflict,
@@ -1412,7 +1439,10 @@ impl Installation {
         let res = self
             .request(
                 Method::DELETE,
-                &format!("/repos/{repo}/issues/{number}/labels/{label}"),
+                &format!(
+                    "/repos/{repo}/issues/{number}/labels/{}",
+                    percent_encode(label)
+                ),
                 None,
             )
             .await?;
@@ -1959,6 +1989,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_branch_name_reaches_github_whole() {
+        // Raw in a URL, what follows `#` or `?` never reaches GitHub: a delete or a move of
+        // `topic#42` would be one of `topic`.
+        let repo = RepoName::parse("o/r").unwrap();
+        let (gh, requests) = fake::serve(vec![
+            (200, "", r#"{"object":{"sha":"s"}}"#),
+            (200, "", r#"{"behind_by":0}"#),
+            (200, "", "{}"),
+            (404, "", "{}"),
+            (404, "", "{}"),
+            (200, "", "[]"),
+            (404, "", "{}"),
+        ])
+        .await;
+        let branch = "team/topic#42?x";
+        gh.branch_sha(&repo, branch).await.unwrap();
+        gh.behind(&repo, "main", branch).await.unwrap();
+        gh.fast_forward_branch(&repo, branch, "s").await.unwrap();
+        gh.delete_branch(&repo, branch).await.unwrap();
+        gh.delete_ref(&repo, &format!("refs/heads/{branch}"))
+            .await
+            .unwrap();
+        gh.pulls_from(&repo, branch).await.unwrap();
+        // A label is one path segment, its slash too.
+        gh.remove_label(&repo, 7, "merge/queue#1").await.unwrap();
+        let encoded = "team/topic%2342%3Fx";
+        assert_eq!(
+            *requests.lock(),
+            [
+                format!("GET /repos/o/r/git/ref/heads/{encoded} HTTP/1.1"),
+                format!("GET /repos/o/r/compare/main...{encoded} HTTP/1.1"),
+                format!("PATCH /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                format!("DELETE /repos/o/r/git/refs/heads/{encoded} HTTP/1.1"),
+                format!("GET /repos/o/r/pulls?state=all&head=o:{encoded} HTTP/1.1"),
+                "DELETE /repos/o/r/issues/7/labels/merge%2Fqueue%231 HTTP/1.1".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn the_label_on_any_open_layer_queues_a_stack_and_on_no_layer_it_does_not() {
         let repo = RepoName::parse("o/r").unwrap();
         let of = |node: Value| serde_json::from_value::<PullRequest>(node).unwrap();
@@ -2405,6 +2476,29 @@ mod tests {
                 "PUT /repos/o/r/pulls/7/reviews/1/dismissals HTTP/1.1",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_delete_github_refuses_fails_and_one_of_a_ref_gone_does_not() {
+        let gone = r#"{"message":"Reference does not exist","status":"422"}"#;
+        let ruleset = r#"{"message":"Repository rule violations found\n\nCannot delete this branch\n\n","status":"422"}"#;
+        let (gh, _) = fake::serve(vec![
+            (422, "", gone),
+            (422, "", gone),
+            (404, "", "{}"),
+            (422, "", ruleset),
+            (422, "", ruleset),
+        ])
+        .await;
+        let repo = RepoName::parse("o/r").unwrap();
+        gh.delete_branch(&repo, "b").await.unwrap();
+        gh.delete_ref(&repo, "refs/heads/b").await.unwrap();
+        gh.delete_branch(&repo, "b").await.unwrap();
+        let refused = gh.delete_branch(&repo, "b").await.unwrap_err();
+        assert!(refused.to_string().contains("Cannot delete"), "{refused}");
+        assert!(refused.is::<DeleteRefused>());
+        let refused = gh.delete_ref(&repo, "refs/heads/b").await.unwrap_err();
+        assert!(refused.is::<DeleteRefused>());
     }
 
     #[tokio::test]

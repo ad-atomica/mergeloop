@@ -7,9 +7,9 @@ use serde_json::{Value, json};
 
 use mergepatrol_core::{ConfigPath, RepoName};
 
-use crate::Installation;
 use crate::app::AsUser;
 use crate::repo::TreeEntry;
+use crate::{Installation, ref_path};
 
 /// Repos per GraphQL query, when finding which have a file.
 const PER_QUERY: usize = 50;
@@ -329,8 +329,9 @@ impl Installation {
             .rest(
                 Method::GET,
                 &format!(
-                    "/repos/{repo}/pulls?state=open&head={}:{branch}",
-                    repo.owner
+                    "/repos/{repo}/pulls?state=open&head={}:{}",
+                    repo.owner,
+                    ref_path(branch)
                 ),
                 None,
             )
@@ -365,7 +366,7 @@ impl Installation {
         let res = self
             .request(
                 Method::PATCH,
-                &format!("/repos/{repo}/git/refs/heads/{}", p.branch),
+                &format!("/repos/{repo}/git/refs/heads/{}", ref_path(p.branch)),
                 Some(json!({ "sha": commit, "force": true })),
             )
             .await?;

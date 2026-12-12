@@ -6,7 +6,7 @@ use mergepatrol_core::RepoName;
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::{Installation, percent_encode};
+use crate::{Installation, percent_encode, ref_path};
 
 /// An issue as GitHub has it, from the REST API or an `issues` webhook, which share its shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,7 +194,11 @@ impl Installation {
         let prs: Vec<Value> = self
             .rest(
                 Method::GET,
-                &format!("/repos/{repo}/pulls?state=all&head={}:{branch}", repo.owner),
+                &format!(
+                    "/repos/{repo}/pulls?state=all&head={}:{}",
+                    repo.owner,
+                    ref_path(branch)
+                ),
                 None,
             )
             .await?;

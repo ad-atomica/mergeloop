@@ -32,11 +32,8 @@ pub(crate) async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<StatusCode, ApiError> {
-    let Some(secret) = state
-        .app_credentials()
-        .await?
-        .and_then(|app| app.webhook_secret)
-    else {
+    let app = state.app_credentials().await?;
+    let Some(secret) = app.as_ref().and_then(|app| app.webhook_secret()) else {
         return Err(ApiError::Status(
             StatusCode::NOT_FOUND,
             "webhooks are not set up".into(),
@@ -46,7 +43,7 @@ pub(crate) async fn receive(
         .get("x-hub-signature-256")
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default();
-    if !signed(&secret, &body, signature) {
+    if !signed(secret, &body, signature) {
         return Err(ApiError::Status(
             StatusCode::UNAUTHORIZED,
             "bad signature".into(),
@@ -395,8 +392,9 @@ fn signed(secret: &str, body: &[u8], signature: &str) -> bool {
     mac.verify_slice(&expected).is_ok()
 }
 
+/// Hex digits only: `u8::from_str_radix` alone also takes a sign, `+a` as `0a`.
 fn decode_hex(s: &str) -> Result<Vec<u8>, ()> {
-    if !s.len().is_multiple_of(2) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(());
     }
     (0..s.len())
@@ -423,6 +421,14 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn a_signature_is_read_as_hex_digits_only() {
+        assert_eq!(decode_hex("0aFf"), Ok(vec![0x0a, 0xff]));
+        // `u8::from_str_radix` reads `+a` as `0a`: the same HMAC, written another way.
+        assert_eq!(decode_hex("+a"), Err(()));
+        assert_eq!(decode_hex("-a"), Err(()));
+    }
 
     #[test]
     fn a_label_on_an_open_pr_is_heard() {

@@ -384,7 +384,9 @@ fn ask_page(client: &McpClient, login: &str, request: &str) -> String {
 }
 
 /// A page of the sign-in: never framed, so no other page can trick a click onto it; its URL
-/// carries the request, so it goes in no `Referer`.
+/// carries the request, so it goes in no other site's `Referer`. Not `no-referrer`: with that a
+/// browser posts the consent form with `Origin: null`, which the cross-site check refuses from a
+/// browser that sends no `Sec-Fetch-Site`.
 fn page(status: StatusCode, body: &str) -> Response {
     let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -402,7 +404,7 @@ fn page(status: StatusCode, body: &str) -> Response {
                 header::CONTENT_SECURITY_POLICY,
                 "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
             ),
-            (header::REFERRER_POLICY, "no-referrer"),
+            (header::REFERRER_POLICY, "same-origin"),
         ],
         html,
     )

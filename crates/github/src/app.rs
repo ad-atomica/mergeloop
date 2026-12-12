@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
@@ -320,6 +320,36 @@ impl Installation {
         Ok(tok.token)
     }
 
+    /// Sends the request `build` makes with this installation's token, as [`send`] does. GitHub
+    /// answers 401 to a token it no longer takes, such as one revoked before it expired: that
+    /// token is forgotten, and the request goes once more with a new one.
+    async fn send(
+        &self,
+        build: impl Fn(&str) -> RequestBuilder,
+        what: &str,
+    ) -> Result<(StatusCode, String)> {
+        let used = std::sync::Mutex::new(String::new());
+        let attempt = || async {
+            let token = self.token().await?;
+            let req = build(&token);
+            *used.lock().unwrap_or_else(PoisonError::into_inner) = token;
+            Ok(req)
+        };
+        let sent = send(attempt, what).await?;
+        if sent.0 != StatusCode::UNAUTHORIZED {
+            return Ok(sent);
+        }
+        let refused = used.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        {
+            let mut cached = self.token.lock().await;
+            // Another request may have minted a new one meanwhile.
+            if cached.as_ref().is_some_and(|(token, _)| *token == refused) {
+                *cached = None;
+            }
+        }
+        send(attempt, what).await
+    }
+
     /// A token that can only read `repo`. It goes into the job sandbox.
     pub async fn read_token(&self, repo: &RepoName) -> Result<String> {
         #[derive(Deserialize)]
@@ -442,20 +472,19 @@ impl Installation {
         path: &str,
         body: Option<Value>,
     ) -> Result<Response> {
-        let (method, body) = (&method, body.as_ref());
-        let build = || async move {
-            let mut req = self
+        let build = |token: &str| {
+            let req = self
                 .app
                 .http
                 .request(method.clone(), format!("{}{path}", self.app.api))
-                .bearer_auth(self.token().await?)
+                .bearer_auth(token)
                 .headers(api_headers());
-            if let Some(body) = body {
-                req = req.json(body);
+            match &body {
+                Some(body) => req.json(body),
+                None => req,
             }
-            Ok(req)
         };
-        let (status, text) = send(build, &format!("{method} {path}")).await?;
+        let (status, text) = self.send(build, &format!("{method} {path}")).await?;
         let body = if text.is_empty() {
             Value::Null
         } else {
@@ -485,20 +514,19 @@ impl Installation {
         variables: Value,
     ) -> Result<T> {
         let body = graphql_body(query, variables);
-        let build = || async {
-            Ok(self
-                .app
+        let build = |token: &str| {
+            self.app
                 .http
                 .post(format!("{}/graphql", self.app.api))
-                .bearer_auth(self.token().await?)
+                .bearer_auth(token)
                 .headers(api_headers())
-                .json(&body))
+                .json(&body)
         };
         graphql_data(
             name,
             Some(self.id),
             false,
-            send(build, "POST /graphql").await?,
+            self.send(build, "POST /graphql").await?,
         )
     }
 
@@ -511,20 +539,19 @@ impl Installation {
         variables: Value,
     ) -> Result<Value> {
         let body = graphql_body(query, variables);
-        let build = || async {
-            Ok(self
-                .app
+        let build = |token: &str| {
+            self.app
                 .http
                 .post(format!("{}/graphql", self.app.api))
-                .bearer_auth(self.token().await?)
+                .bearer_auth(token)
                 .headers(api_headers())
-                .json(&body))
+                .json(&body)
         };
         graphql_data(
             name,
             Some(self.id),
             true,
-            send(build, "POST /graphql").await?,
+            self.send(build, "POST /graphql").await?,
         )
     }
 }
@@ -869,7 +896,8 @@ fn json_ok<T: DeserializeOwned>((status, body): (StatusCode, String)) -> Result<
     Ok(serde_json::from_str(&body)?)
 }
 
-/// Revokes an installation token: the token itself is the credential.
+/// Revokes an installation token: the token itself is the credential. One GitHub no longer takes
+/// is revoked already.
 pub async fn revoke_token(token: &str) -> Result<()> {
     revoke_token_at(API, token).await
 }
@@ -886,7 +914,8 @@ async fn revoke_token_at(api: &str, token: &str) -> Result<()> {
             .headers(api_headers()))
     };
     let (status, body) = send(build, "revoke a token").await?;
-    if !status.is_success() {
+    // 401: GitHub no longer takes the token, revoked or expired already.
+    if !status.is_success() && status != StatusCode::UNAUTHORIZED {
         bail!("revoke a token: {status} {body}");
     }
     Ok(())
@@ -1389,8 +1418,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_revoke_fails() {
+    async fn a_token_github_no_longer_takes_is_revoked_already() {
         let (gh, _) = fake::serve(vec![(401, "", r#"{"message":"Bad credentials"}"#)]).await;
+        revoke_token_at(&gh.app.api, "t").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_refused_revoke_fails() {
+        let (gh, _) = fake::serve(vec![(403, "", r#"{"message":"Forbidden"}"#)]).await;
         assert!(revoke_token_at(&gh.app.api, "t").await.is_err());
+    }
+
+    const BAD_CREDENTIALS: &str = r#"{"message":"Bad credentials"}"#;
+
+    #[tokio::test]
+    async fn a_token_github_answers_401_is_minted_anew_and_the_request_sent_again() {
+        let (gh, requests) = fake::serve_whole(vec![
+            (401, "", BAD_CREDENTIALS),
+            (201, "", r#"{"token":"t2"}"#),
+            (200, "", r#"{"ok":true}"#),
+            (200, "", r#"{"data":{"ok":true}}"#),
+        ])
+        .await;
+        let v: Value = gh.rest(Method::GET, "/x", None).await.unwrap();
+        assert_eq!(v["ok"], true);
+        // The new token is kept: the next request goes with it, and mints none.
+        let _: Value = gh.graphql("ok", "{ ok }", json!({})).await.unwrap();
+        let requests = requests.lock();
+        let lines: Vec<_> = requests.iter().map(|r| r.lines().next().unwrap()).collect();
+        assert_eq!(
+            lines,
+            [
+                "GET /x HTTP/1.1",
+                "POST /app/installations/1/access_tokens HTTP/1.1",
+                "GET /x HTTP/1.1",
+                "POST /graphql HTTP/1.1",
+            ]
+        );
+        for i in [2, 3] {
+            let request = requests[i].to_lowercase();
+            assert!(
+                request.contains("authorization: bearer t2\r\n"),
+                "{request}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_second_401_is_the_answer() {
+        let (gh, requests) = fake::serve(vec![
+            (401, "", BAD_CREDENTIALS),
+            (201, "", r#"{"token":"t2"}"#),
+            (401, "", BAD_CREDENTIALS),
+        ])
+        .await;
+        let res = gh.request(Method::GET, "/x", None).await.unwrap();
+        assert_eq!(res.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(requests.lock().len(), 3);
     }
 }

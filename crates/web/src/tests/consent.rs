@@ -106,11 +106,13 @@ impl SignIn {
         (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
     }
 
-    /// The page's answer `decision` for `request`, as the browser with `cookies` posts it.
+    /// The page's answer `decision` for `request`, as the browser with `cookies` posts it: with
+    /// the page's `Origin`, and as an older browser, with no `Sec-Fetch-Site`.
     async fn answer_as(&self, cookies: &str, request: &str, decision: &str) -> Response {
         let req = Request::post("/oauth/consent")
             .header("content-type", "application/x-www-form-urlencoded")
             .header("cookie", cookies)
+            .header("origin", DASHBOARD)
             .body(Body::from(format!("request={request}&decision={decision}")))
             .unwrap();
         send(&self.router, req).await
@@ -164,7 +166,9 @@ async fn an_mcp_sign_in_gives_its_code_only_after_the_user_allows_it(pool: PgPoo
         "the form carries the request"
     );
     assert_eq!(headers["x-frame-options"], "DENY");
-    assert_eq!(headers["referrer-policy"], "no-referrer");
+    // Its URL goes to no other site, but its form's post carries its Origin: with `no-referrer`
+    // a browser sends `Origin: null`, which one without `Sec-Fetch-Site` gets refused for.
+    assert_eq!(headers["referrer-policy"], "same-origin");
     assert_eq!(headers["cache-control"], "no-store");
 
     let (back, _) = redirect(&sign_in.answer("allow").await);

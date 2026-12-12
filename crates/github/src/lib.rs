@@ -16,16 +16,27 @@ pub use app::{
 };
 pub use checks::{
     BranchRules, CheckListing, CheckState, Checks, FailedJob, JobFailure, ListedCheckRun,
-    ListedWorkflowRun,
+    ListedWorkflowRun, RerunRefused,
 };
 pub use codeowners::CodeOwners;
 pub use files::{BranchFile, ConfigFile, GitObject, ObjectsAt, Proposal, PullRef, SYMLINK_MODE};
 pub use issues::{Issue, LanePull, Listed};
 pub use repo::{
-    BranchMerge, BranchMove, HeadRepository, MergeOutcome, PrDetails, PullRequest, RepoOwner,
-    RepoSnapshot, ReviewThread, SnapshotParts, StackRef, ThreadComment, TreeEntry, queued,
+    BranchMerge, BranchMove, DeleteRefused, HeadRepository, MergeOutcome, PrDetails, PullRequest,
+    RepoOwner, RepoSnapshot, ReviewThread, SnapshotParts, StackRef, ThreadComment, TreeEntry,
+    queued,
 };
 pub use setup::{AppCredentials, GithubUser};
+
+/// The ref `name`, as `heads/x` or a branch's `team/x`, for a URL's path or a query value: each
+/// of its segments percent-encoded, its slashes kept. Raw, what follows a `#` or `?` never reaches
+/// GitHub, and a call is for another branch.
+pub(crate) fn ref_path(name: &str) -> String {
+    name.split('/')
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
 
 /// `s` as one part of a URL: a path segment or a query value.
 pub fn percent_encode(s: &str) -> String {

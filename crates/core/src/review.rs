@@ -353,9 +353,9 @@ pub const ISSUE_URL_CHARS: usize = 1_500;
 
 impl Finding {
     /// Whether it is about `title`: as a later review raises the same finding again, however it
-    /// is cased or spaced.
+    /// is cased or spaced. Case is lowered as `thread_title` lowers it, beyond ASCII.
     pub fn titled(&self, title: &str) -> bool {
-        self.title.trim().eq_ignore_ascii_case(title.trim())
+        self.title.trim().to_lowercase() == title.trim().to_lowercase()
     }
 
     /// Whether `other` raises the same finding.
@@ -563,10 +563,13 @@ fn same_issue(a: &Finding, b: &Finding) -> bool {
             .any(|p| b.locations().any(|q| same_place(p, q)))
     };
     let titled = || a.file == b.file && title_words(&a.title) == title_words(&b.title);
+    // A line counts only with its file, as `locations` has it.
+    let placed = |f: &Finding| f.file.is_some() && f.line.is_some();
     a.kind == b.kind
-        && match (a.line, b.line) {
-            (Some(_), Some(_)) => near(),
-            _ => near() || titled(),
+        && if placed(a) && placed(b) {
+            near()
+        } else {
+            near() || titled()
         }
 }
 
@@ -799,27 +802,40 @@ pub const REPLY_MARKS: [&str; 2] = ["<!-- mergeloop-reply -->", "<!-- mergepatro
 /// The most characters a comment shows of a finding's title.
 pub const TITLE_CHARS: usize = 300;
 
-/// `text`, at most `max` characters of it: one cut short ends in `…`.
+/// `text`, at most `max` characters of it: one cut short ends in `…`. Nothing fits in 0.
 pub fn clip(text: &str, max: usize) -> std::borrow::Cow<'_, str> {
     if text.chars().count() <= max {
         return text.into();
     }
-    let mut cut: String = text.chars().take(max - 1).collect();
+    let Some(kept) = max.checked_sub(1) else {
+        return "".into();
+    };
+    let mut cut: String = text.chars().take(kept).collect();
     cut.push('…');
     cut.into()
 }
 
-/// A finding's title as threads match it: as bounded as the comment that carries it.
+/// A finding's title as threads match it: as bounded as the comment that carries it, and with
+/// every run of dashes down to one, so it cannot hold the `-->` that ends that comment.
 pub fn thread_title(title: &str) -> String {
-    clip(&title.trim().to_lowercase().replace("--", "-"), TITLE_CHARS).into_owned()
+    let lower = title.trim().to_lowercase();
+    let mut folded = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        if !(c == '-' && folded.ends_with('-')) {
+            folded.push(c);
+        }
+    }
+    clip(&folded, TITLE_CHARS).into_owned()
 }
 
-/// The title of the finding a thread of MergeLoop's is about, from the comment that starts it.
+/// The title of the finding a thread of MergeLoop's is about, from the comment that starts it,
+/// as `thread_title` has it: a thread written while runs of dashes folded only in pairs matches
+/// its finding still.
 pub fn finding_title(first_comment: &str) -> Option<String> {
     let rest = FINDING_MARKS
         .iter()
         .find_map(|m| Some(&first_comment[first_comment.find(m)? + m.len()..]))?;
-    Some(rest[..rest.find(" -->")?].to_owned())
+    Some(thread_title(&rest[..rest.find(" -->")?]))
 }
 
 /// A human's answer about one finding.
@@ -1795,5 +1811,66 @@ mod tests {
         let near = |line| at("x", Kind::Other, "a.rs", line, Lean::Change, 80);
         let merged = merge_reviews(vec![vec![near(1), near(2)], vec![near(3)]]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn nothing_fits_in_a_clip_of_0() {
+        assert_eq!(clip("", 0), "");
+        assert_eq!(clip("ab", 0), "");
+        assert_eq!(clip("ab", 1), "…");
+        assert_eq!(clip("ab", 2), "ab");
+    }
+
+    #[test]
+    fn a_thread_title_folds_every_run_of_dashes_to_one() {
+        assert_eq!(thread_title("  The --Lock-- Races\n"), "the -lock- races");
+        assert_eq!(thread_title("a---b"), "a-b");
+        assert_eq!(thread_title("a ----> b"), "a -> b");
+    }
+
+    #[test]
+    fn a_title_with_an_arrow_of_dashes_reads_back_from_its_thread() {
+        let title = "Retry loop ---> never ends";
+        let comment = format!("{}{} -->\nbody", FINDING_MARKS[0], thread_title(title));
+        assert_eq!(finding_title(&comment), Some(thread_title(title)));
+    }
+
+    #[test]
+    fn a_thread_written_before_dashes_folded_whole_still_matches() {
+        // `a---b` was written `a--b` while pairs of dashes folded once.
+        let comment = format!("{}a--b -->\nbody", FINDING_MARKS[0]);
+        assert_eq!(finding_title(&comment), Some(thread_title("a---b")));
+    }
+
+    #[test]
+    fn titled_folds_case_as_thread_title_does() {
+        let f = Finding {
+            title: "Straße Ü".into(),
+            ..finding(Kind::Other, 90, Lean::Change)
+        };
+        assert!(f.titled(" STRAßE Ü "));
+        assert!(f.titled("straße ü"));
+        assert_eq!(thread_title("Straße Ü"), thread_title("straße ü"));
+        // Lowering is not case folding: `SS` is still not `ß`.
+        assert!(!f.titled("STRASSE Ü"));
+    }
+
+    #[test]
+    fn two_findings_with_a_line_and_no_file_merge_by_title() {
+        let f = |id: &str, file: Option<&str>, line| Finding {
+            id: id.into(),
+            title: "The lock races".into(),
+            file: file.map(str::to_owned),
+            line: Some(line),
+            ..finding(Kind::Other, 90, Lean::Change)
+        };
+        let merged = merge_reviews(vec![vec![f("a", None, 10)], vec![f("b", None, 400)]]);
+        assert_eq!(merged.len(), 1);
+        // With a file, lines far apart are still two issues.
+        let placed = merge_reviews(vec![
+            vec![f("a", Some("a.rs"), 10)],
+            vec![f("b", Some("a.rs"), 400)],
+        ]);
+        assert_eq!(placed.len(), 2);
     }
 }
