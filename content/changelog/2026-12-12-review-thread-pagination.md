@@ -1,6 +1,7 @@
 ---
 title: The queue waits for review threads past the first 100
 kind: fixed
+pr: 64
 ---
 
-With **Require resolved comments** enabled, a PR with more than 100 review threads stays on hold until every thread is resolved.
+When the review gate checks **Require resolved comments**, it now counts open threads past the first 100. Resolving the last open thread clears that hold.
