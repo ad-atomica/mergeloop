@@ -5146,6 +5146,37 @@ async fn a_merge_still_pending_after_a_restart_is_waited_for() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_pending_merge_retargeted_to_a_branch_without_a_queue_is_held() {
+    let run = Run::new(Fake::new(|s| {
+        s.add_branch("release");
+        s.add_pr(1);
+    }));
+    cut_short_while_merging(&run, MergeHang::Pending).await;
+    run.gh.with_mut(|s| s.retarget(1, "release"));
+
+    run.tick().await;
+    assert_eq!(run.gh.with(|s| s.branches["release"].clone()), "release-0");
+    assert_eq!(run.gh.with(|s| s.merge_asks), 0);
+    assert_eq!(run.kinds(1).last().unwrap(), "held");
+    assert!(run.exits().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pending_batch_merge_waits_if_its_pr_checks_restart() {
+    let run = Run::batching(Fake::new(prs(&[1, 2])));
+    cut_short_while_merging(&run, MergeHang::Pending).await;
+    run.gh.with_mut(|s| {
+        s.checks_on
+            .insert(s.head(1), [("ci".into(), CheckState::Pending)].into())
+    });
+
+    run.drain().await;
+    assert_eq!(run.merged(), [2]);
+    assert_eq!(run.lane_into("main"), Some(vec![1]));
+    assert_eq!(run.kinds(1).last().unwrap(), "held");
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_stack_that_merges_during_a_restart_is_seen_through() {
     let run = Run::new(Fake::new(|s| s.add_stack(10, &[1, 2], &[2])));
     cut_short_while_merging(&run, MergeHang::Merged).await;

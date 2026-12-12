@@ -1285,13 +1285,40 @@ async fn tick_lane(
         settings: &settings,
     };
     let mut lane = read.lane(trunk);
-    if let Some(merge) = lane.merging.clone() {
-        let number = merge.number;
-        if resume_merge(ctx, gh, at, &mut lane, &units, merge).await? {
+    if let Some(merge) = lane.merging.as_ref() {
+        // Sync leaves active jobs alone. This job was interrupted, so any unmerged
+        // entries must qualify again before we can submit another merge.
+        for entry in &mut lane.entries {
+            if entry.state == EntryState::Active {
+                entry.state = EntryState::Waiting;
+            }
+        }
+        if let Some((sha, prs)) = completed_merge(gh, repo, merge).await? {
+            // Report a completed merge before sync sees that its PRs left the queue.
+            let number = merge.number;
+            merged(ctx, &settings, gh, &key, &prs, &sha).await?;
+            lane.remove(number);
+            lane.merging = None;
+            ctx.store.save_lane(&key, &lane).await?;
+            ctx.flakes.forget(&key, &prs);
             units.retain(|u| u.number != number);
         }
     }
     sync_lane(ctx, gh, read, at, &mut lane, &units, &[]).await?;
+    if let Some(merge) = &lane.merging {
+        if lane.batch_branch.is_none()
+            && lane
+                .entries
+                .iter()
+                .any(|e| e.number == merge.number && e.state == EntryState::Waiting)
+        {
+            lane.activate(merge.number);
+        } else {
+            // A held or departed PR has no merge to resume. A batch resumes as a whole below.
+            lane.merging = None;
+            ctx.store.save_lane(&key, &lane).await?;
+        }
+    }
 
     // Jobs run inside the tick, so a job still active here was cut short by a restart. A single
     // PR runs again. A batch picks up where it was, unless what it tests changed: then it is
@@ -2400,7 +2427,7 @@ async fn merged(
 }
 
 /// Saves in the lane the merge of `unit` at its top's `head`, before GitHub is asked for it: a
-/// restart while GitHub merges leaves it to `resume_merge`, not to the sync, which takes merged
+/// restart while GitHub merges leaves it to `completed_merge`, not to the sync, which takes merged
 /// PRs for dequeued.
 async fn start_merge(
     ctx: &Ctx,
@@ -2459,71 +2486,32 @@ async fn carry_layer(
     Ok(())
 }
 
-/// Sees through the merge a restart cut short, and whether it merged. Asked again while it is
-/// still open, GitHub waits for the merge pending, or merges it as the job would have. Otherwise
-/// it merged, or it left the queue unmerged.
-async fn resume_merge(
-    ctx: &Ctx,
+/// What GitHub merged while the queue was down. A stack may have changed shape:
+/// report only the recorded layers that actually merged with its top.
+async fn completed_merge(
     gh: &dyn GitHub,
-    at: LaneRead<'_>,
-    lane: &mut Lane,
-    units: &[Unit],
-    merge: PendingMerge,
-) -> Result<bool> {
-    let LaneRead {
-        key,
-        snap,
-        settings,
-    } = at;
-    let repo = &key.repo;
-    let open = units.iter().any(|u| {
-        u.number == merge.number
-            && u.top().number == merge.top
-            && u.top().head_ref_oid == merge.head
-            && u.prs() == merge.prs
-            && u.hold_reason().is_none()
-    });
-    let sha = if open {
-        match merge_allowed(gh, settings, key, snap, merge.top, &merge.head, 0).await? {
-            MergeOutcome::Merged { sha } => Some(sha),
-            MergeOutcome::Rejected(_) => None,
-        }
-    } else {
-        // A stack can change while this process is down. Confirm each recorded layer instead of
-        // treating the old list as the result of the merge. A removed layer must not receive a
-        // merged exit or comment just because the recorded top PR merged.
-        let mut merged_prs = Vec::with_capacity(merge.prs.len());
-        let mut top_sha = None;
-        for pr in &merge.prs {
-            let current = gh.pull_request(repo, *pr).await?;
-            if let Some(pr_sha) = gh.merged_as(repo, *pr, &current.head_ref_oid).await? {
-                if *pr == merge.top {
-                    top_sha = Some(pr_sha);
-                }
-                merged_prs.push(*pr);
+    repo: &RepoName,
+    merge: &PendingMerge,
+) -> Result<Option<(String, Vec<PrNumber>)>> {
+    let top = gh.pull_request(repo, merge.top).await?;
+    let Some(sha) = gh.merged_as(repo, merge.top, &top.head_ref_oid).await? else {
+        return Ok(None);
+    };
+    let mut prs = Vec::with_capacity(merge.prs.len());
+    for &pr in &merge.prs {
+        if pr != merge.top {
+            let current = gh.pull_request(repo, pr).await?;
+            if gh
+                .merged_as(repo, pr, &current.head_ref_oid)
+                .await?
+                .is_none()
+            {
+                continue;
             }
         }
-        if let Some(sha) = top_sha {
-            // Preserve the actual set for the reporting call below.
-            lane.merging = None;
-            lane.remove(merge.number);
-            merged(ctx, settings, gh, key, &merged_prs, &sha).await?;
-            ctx.store.save_lane(key, lane).await?;
-            ctx.flakes.forget(key, &merged_prs);
-            return Ok(true);
-        }
-        None
-    };
-    lane.merging = None;
-    if let Some(sha) = &sha {
-        lane.remove(merge.number);
-        merged(ctx, settings, gh, key, &merge.prs, sha).await?;
+        prs.push(pr);
     }
-    ctx.store.save_lane(key, lane).await?;
-    if sha.is_some() {
-        ctx.flakes.forget(key, &merge.prs);
-    }
-    Ok(sha.is_some())
+    Ok(Some((sha, prs)))
 }
 
 /// What the comment of a PR that joins an entry in `state` says: where the entry stands.
@@ -2618,6 +2606,13 @@ fn built_batch(
         .steps
         .iter()
         .map(|s| {
+            if !lane
+                .entries
+                .iter()
+                .any(|e| e.number == s.number && !matches!(e.state, EntryState::Held(_)))
+            {
+                return None;
+            }
             let mut unit = units.iter().find(|u| u.number == s.number)?.clone();
             // As tested: `stale` compares them with GitHub now.
             if unit.stacked {
@@ -3438,9 +3433,23 @@ async fn run_job(
     let mut failing = 0;
     let mut unreported = Unreported::default();
     let mut sync = SyncWhileRunning::new();
-    // Only the job's first pass may skip the rebase, and `as_is` says it did.
-    let mut may_skip_rebase = true;
+    // A restart can reuse the published head. Resume at checks so the job applies the
+    // same destination, head and review checks as it would before any other merge.
     let mut as_is = false;
+    if let Some(merge) = lane.merging.take()
+        && merge.number == unit.number
+        && merge.top == unit.top().number
+        && merge.head == unit.top().head_ref_oid
+        && merge.prs == prs
+    {
+        heads = head_shas(unit);
+        job.phase = Phase::AwaitingChecks {
+            head: merge.head,
+            base: snap.trunk_sha.clone(),
+        };
+        as_is = true;
+    }
+    let mut may_skip_rebase = !as_is;
 
     loop {
         let mut now = unit.refreshed(gh, repo).await?;
