@@ -73,9 +73,7 @@ The new origin's `/auth/login` must send `redirect_uri=https://mergeloop.ai/auth
 to GitHub, and sign-in must complete in a browser. People sign in again on the new origin:
 the browser cannot carry a host-only session cookie between these domains.
 
-The public GitHub App's name and the Stripe product's name (including receipts and customer
-portal branding) also need updating in their owner settings. This repo sends no outbound
-email itself. Keep the existing Stripe product/price IDs and subscription records.
+Update the public GitHub App's name in its owner settings. This repo sends no outbound email itself.
 
 The GitHub repo is now `agent-labs-dev/mergeloop`; GitHub redirects the old name, and the
 deploy's workload identity matches the repo's ID, not its name. Releases name their

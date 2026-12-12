@@ -59,8 +59,7 @@ pub struct RepoStatusView {
     pub forced: Option<SwitchView>,
     /// Why the queue is paused: the config file does not parse.
     pub config_error: Option<String>,
-    /// Why a PR queued now goes on hold, whatever the PR, as `queue.hold` says it once it is
-    /// queued: `no_subscription` or `fair_use_limit`. Null when nothing about the repo holds it.
+    /// Always null. Retained for clients of the versioned API.
     pub hold: Option<HoldView>,
     /// The agent's tasks on this repo that the workspace has no model key for. Null when it has
     /// one for each.
@@ -164,10 +163,6 @@ pub enum HoldReasonView {
     ForkEditsOff,
     /// It targets a branch without a queue.
     NoQueue,
-    /// A private repo without a MergeLoop subscription.
-    NoSubscription,
-    /// The account's public repos are over MergeLoop's fair-use limit for the hour.
-    FairUseLimit,
     /// Getting ready off the lane: the agent resolves its conflict.
     PrepRebasing,
     /// Getting ready off the lane: its checks run.
@@ -229,8 +224,6 @@ impl From<&Hold> for HoldView {
             Hold::WorkflowApproval => HoldReasonView::WorkflowApproval,
             Hold::ForkEditsOff { .. } => HoldReasonView::ForkEditsOff,
             Hold::NoQueue { .. } => HoldReasonView::NoQueue,
-            Hold::NoSubscription => HoldReasonView::NoSubscription,
-            Hold::FairUseLimit => HoldReasonView::FairUseLimit,
             Hold::PrepRebasing => HoldReasonView::PrepRebasing,
             Hold::PrepChecks { .. } => HoldReasonView::PrepChecks,
             Hold::PrepFixing => HoldReasonView::PrepFixing,
@@ -251,7 +244,7 @@ impl From<&Hold> for HoldView {
 }
 
 impl RepoStatusView {
-    /// The repo's status, with what would hold or stop a PR queued now.
+    /// The repo's status and any missing model keys for its configured agent tasks.
     pub(crate) async fn read(
         app: &AppState,
         repo: &RepoName,
@@ -264,11 +257,6 @@ impl RepoStatusView {
         };
         if view.state == RepoStateView::Off {
             return Ok(view);
-        }
-        // The queue's own gate, as its next tick decides it.
-        if let (Some(billing), Some(private)) = (&app.billing, state.private) {
-            let gate = billing.gate(id, &repo.owner, private, unix_now() as i64);
-            view.hold = gate.await?.map(|g| HoldView::from(&g.reason));
         }
         let mut missing = Vec::new();
         for t in &state.agent {
@@ -397,7 +385,9 @@ pub(crate) async fn statuses(
                 let e = &entries[place];
                 let stage = e.state.stage().map(crate::api::StageView::from);
                 let (state, hold) = match &e.state {
-                    EntryState::Waiting => (QueueStateView::Waiting, None),
+                    EntryState::Waiting | EntryState::RetiredHold { .. } => {
+                        (QueueStateView::Waiting, None)
+                    }
                     EntryState::Active => (QueueStateView::Running, None),
                     EntryState::Held(hold) => (QueueStateView::Held, Some(hold.into())),
                 };

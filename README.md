@@ -12,7 +12,7 @@ the file leaves out stays `mergepatrol`, and updating the repo's skill moves it 
 `skills/mergepatrol` to `skills/mergeloop`. Self-hosting still reads the `MERGEPATROL_*`
 environment variables.
 
-This repo, `ad-atomica/mergeloop`, began as a fork of `agent-labs-dev/mergeloop` and now goes its own way. Where this README describes the hosted MergeLoop at mergeloop.ai, the public Merge Loop App or its pricing, it describes upstream's service, not this repo's. Changelog entries that came from upstream link to upstream's PRs.
+This repo, `ad-atomica/mergeloop`, began as a fork of `agent-labs-dev/mergeloop` and now goes its own way. Where this README describes the hosted MergeLoop at mergeloop.ai or the public Merge Loop App, it describes upstream's service, not this repo's. Changelog entries that came from upstream link to upstream's PRs.
 
 ## Try it
 
@@ -24,7 +24,7 @@ The hosted MergeLoop at https://mergeloop.ai runs the public GitHub App [Merge L
 4. In **Settings**, add an Anthropic or OpenAI API key. Create one for MergeLoop alone, with a spend limit.
 5. Add the `mergeloop` label to a PR on GitHub. The dashboard's **Queue** page shows each queue in the order it merges, each PR's stage, and what holds it; a PR opens on GitHub.
 
-Public repos are free. Private repos cost $15 a seat a month, after a free trial: see [Pricing](#pricing). To run your own, see [Run it](#run-it).
+To run this fork on public or private repositories, see [Run it](#run-it). You supply the host and any model credentials the agent uses.
 
 ## How it works
 
@@ -38,7 +38,6 @@ A labeled PR keeps its place in line, on hold, until GitHub would merge it and t
 - It has the reviews its branch protection or rulesets require, and no requested changes from a required reviewer. MergeLoop reads GitHub's review decision, so a repo that requires no review needs none.
 - It targets the default branch, or a branch in `branches` of the config file.
 - With **Automatic review** on, the agent's review holds nothing, and every review thread on the PR is resolved: its author fixed or answered each comment, and a human answered anything the review asked.
-- On the hosted MergeLoop, a private repo has a subscription, and a public repo's workspace is under the [fair-use limit](#pricing).
 
 Then it runs alone or tested in a [batch](#batches), and merges once its checks pass. Alone, it is rebased unless GitHub can already merge it as it is: its checks passed on its head, it has no conflict, it is not a stack, and the branch is not strict about being up to date. That skips a run of CI, at the cost of merging a PR that was not tested with the branch's newest commits. Turn on "Require branches to be up to date" to always rebase. Only the base branch's required checks count. A branch with no required checks counts every check on the commit, so turn on required checks for CI that must pass. The merge uses the repo's default merge method on GitHub. The PR's comment and the dashboard say what holds a PR.
 
@@ -126,16 +125,6 @@ A maintainer queues a PR from a fork with the label, as any other. Its author is
 A stack with a PR from a fork is not supported yet.
 
 The agent's review is answered in its threads on GitHub, which MergeLoop hears of from the `pull_request_review_comment`, `pull_request_review_thread` and `issue_comment` events. An App created before those events were added must subscribe to them on GitHub; until then, only an approval or a request for changes answers the review.
-
-## Pricing
-
-The hosted MergeLoop is free on public repos. Private repos cost $15 a month per seat, after a free trial of 14 days that needs no card. Either way, the agent runs on your own model API key.
-
-- **Public repos** have a fair-use limit across a workspace: 100 PRs joining a queue, and 50 jobs (rebases and fixes), an hour. Over it, waiting PRs go on hold, keep their place, and go on once the last hour is under the limit. A PR already running finishes.
-- **Private repos** need a subscription, started from the dashboard's Settings. Without one, their waiting PRs go on hold, with a comment that links there.
-- **A seat** is a developer whose PR joined a private repo's queue. They take it with their first such PR, and keep it until removed in Settings. A seat added mid-month is charged for the rest of it; a removed one drops off the next bill. A PR authored by an App, such as Dependabot, takes no seat, except a PR the [build lane](#the-build-lane) opened: that one is the PR of the developer whose daemon holds its build, and takes their seat as a PR they opened would.
-
-A self-hosted MergeLoop has no limits, and bills no one.
 
 ## Run it
 
@@ -366,7 +355,7 @@ A GitHub token reaches only the repos GitHub lets it read: MergeLoop cannot tell
 | `set_repo` | Turns a repo's queue on or off, or back to following its config file: needs admin on the repo | Or a token with admin on the repo |
 | `pull_status` | Where a PR is, as `/api/v1` below says, and its latest events, failed jobs that passed on a rerun included | |
 | `next_need` | What a PR needs next from the agent that queued it, with what to do: waits for a newer one with `after` and `wait` | |
-| `queue_pull` | Queues a PR, or its stack. `priority` puts it at the front. Says when it goes on hold whatever the PR, or the agent has no model key | |
+| `queue_pull` | Queues a PR, or its stack. `priority` puts it at the front. Reports its queue status and any missing model key | |
 | `dequeue_pull` | Takes a PR, and its stack, out of the queue | |
 | `get_agent_review` | The agent's review of the exact GitHub head currently published for a queued PR: what it found, what it sent back to the author, and what it asks a human | |
 | `retry_agent_review` | Retry a failed automatic review of the exact current head, as its author, within the retry limit; refused when the agent refused the PR (a fork, or too large) or the review ran out of its time or turns | Yes |
@@ -395,10 +384,6 @@ A GitHub token reaches only the repos GitHub lets it read: MergeLoop cannot tell
 | `mint_build_token` | A token for the repo of a build you hold, and nothing else: `push` pushes its branch and acts on its PR, `read` only reads | Yes |
 | `open_build_pr` | Has the App open the PR of a build you hold, once its branch is pushed | Yes |
 | `report_build` | Says whether the PR of a build you hold is landing, waiting on a human, or merged | Yes |
-| `get_billing` | The workspace's plan and seats | Yes |
-| `start_checkout` | A Stripe page to subscribe | Yes |
-| `open_billing_portal` | A Stripe page to manage the subscription | Yes |
-| `free_seat` | Frees a seat | Yes |
 <!-- /tools -->
 
 Each tool calls a route of the JSON API under `/api`, which the dashboard uses. A script can call the API itself with the same `Authorization: Bearer` header:
@@ -458,10 +443,10 @@ The second form reads up to 100 PRs of one repo, as `{ "pulls": [...] }` in the 
 | `url` | Where to open the PR: its lane in the dashboard while queued, the repo's settings while MergeLoop is off there, and the PR on GitHub otherwise |
 | `mergeloop.state` | `on`, `off` (no App on the repo, no config file, or turned off), or `paused` (the config file does not parse: `config_error` says why) |
 | `mergeloop.override` | `on` or `off` when turned so in the dashboard, whatever the config file says. `null` follows the file |
-| `mergeloop.hold` | Why any PR queued now goes on hold, before it is queued: `{ reason, layer, message }` as in `queue.hold`, with `reason` `no_subscription` (a private repo on the hosted MergeLoop, without a subscription) or `fair_use_limit`. `null` when nothing about the repo holds it |
+| `mergeloop.hold` | Always `null`. See `queue.hold` for a queued PR’s hold |
 | `mergeloop.missing_key` | The agent's tasks on this repo that the workspace has no model key for: `{ tasks, message, settings_url }`, each task `{ task, provider }` with `task` `rebase` (resolving a rebase's conflicts), `fix` (fixing failed checks) or `review`. Without the key, a conflict or a failed check ejects the PR. `settings_url` is where to add the key. `null` when the workspace has a key for each task |
 | `queue` | `null` unless queued. `state` is `waiting`, `running` or `held`. `position` counts from 1 in the order the queue takes PRs. `stack` is `{ id, layers }` for a stack, `id` being GitHub's id of the stack, no PR number. `batch_pr` is the draft PR testing it, while it runs in a batch |
-| `queue.hold.reason` | `draft`, `review_required`, `changes_requested`, `workflow_approval` (a fork PR's runs wait for approval), `fork_edits_off` (a fork PR behind its trunk that does not allow edits by maintainers), `no_queue` (it targets a branch without a queue), `no_subscription`, `fair_use_limit`, `agent_unavailable` (the agent cannot run for a reason outside the PR, as a key out of credit: it tries again on its own), `reviewing` (the agent's automatic review runs), `review_asks` (that review waits for a human's answers), `review_failed` (that review failed: its author may retry it with `retry_agent_review` unless the agent refused the PR or the review ran out of its time or turns, or a human reviews the PR), `review_changes` (it sent findings back to the author, or a human answering it asked for changes, and it waits for the author) or `unresolved_threads` (review threads on it are unresolved, and the gate waits for them all). `layer` is the stack's PR that holds it |
+| `queue.hold.reason` | `draft`, `review_required`, `changes_requested`, `workflow_approval` (a fork PR's runs wait for approval), `fork_edits_off` (a fork PR behind its trunk that does not allow edits by maintainers), `no_queue` (it targets a branch without a queue), `agent_unavailable` (the agent cannot run for a reason outside the PR, as a key out of credit: it tries again on its own), `reviewing` (the agent's automatic review runs), `review_asks` (that review waits for a human's answers), `review_failed` (that review failed: its author may retry it with `retry_agent_review` unless the agent refused the PR or the review ran out of its time or turns, or a human reviews the PR), `review_changes` (it sent findings back to the author, or a human answering it asked for changes, and it waits for the author) or `unresolved_threads` (review threads on it are unresolved, and the gate waits for them all). `layer` is the stack's PR that holds it |
 | `merged`, `ejected` | How it last left the queue: `{ at, sha }` or `{ at, reason }`. Both `null` while it is queued, and when it left otherwise |
 
 Every response has an `ETag`: send it back as `If-None-Match` for a `304` when nothing changed. Each caller, by its token, has 5,000 calls an hour, a `304` included, which `x-ratelimit-limit`, `x-ratelimit-remaining`, `x-ratelimit-used` and `x-ratelimit-reset` (Unix seconds) report. Past the limit, a `429` has a `retry-after`, in seconds. So does a `503` when GitHub's own rate limit is used up.
@@ -601,7 +586,7 @@ The daemon's own git on a build names the worktree's git dir rather than followi
 
 ### Whose PR a built PR is
 
-GitHub has the App's bot as the author of a built PR. Everywhere MergeLoop asks whose PR it is, it is the PR of the developer whose daemon holds its build at that moment: the seat it takes when it joins a private repo's queue, and the name it is kept under in the history, the people view and the queue's events. A developer has one seat whether their PRs are built or their own. When a stale build is taken over, the seat already taken when the PR joined stays; the next count made, such as its leaving the queue, is the new holder's. A seat is kept by GitHub login, as for every PR, and the daemon's login is the one from its sign-in: a developer who renames their GitHub account, even only its capitalization, runs `mergeloop login` again, or their built PRs take a seat under the old name beside the one their own PRs take.
+GitHub lists the App as the author of a built PR. MergeLoop attributes the PR to the developer who holds its build when it records a queue event or exit. The queue history and people view show that developer.
 
 ### Dark merges
 
@@ -668,22 +653,6 @@ This is the hosted MergeLoop at `https://mergeloop.ai`. It runs the public App [
 | `MERGEPATROL_SANDBOX_WARM_POOL` | The `SandboxWarmPool` that sandboxes are claimed from. `mergepatrol-job` by default |
 | `MERGEPATROL_POSTHOG_KEY` | The PostHog project key. Turns on product analytics (below) |
 | `MERGEPATROL_POSTHOG_HOST` | The PostHog host. `https://us.i.posthog.com` by default |
-
-### Billing
-
-Billing runs through Stripe, and is off unless the three `MERGEPATROL_STRIPE_*` variables below are set. In Stripe, create:
-
-1. A product, with a recurring price of $15 a month per unit: `MERGEPATROL_STRIPE_PRICE`. MergeLoop keeps each subscription's quantity at the workspace's seats.
-2. A webhook endpoint at `<public URL>/webhooks/stripe`, for `checkout.session.completed` and `customer.subscription.created`, `.updated` and `.deleted`: its signing secret is `MERGEPATROL_STRIPE_WEBHOOK_SECRET`.
-3. The customer portal's settings, where a customer adds a card, sees invoices, or cancels.
-
-A workspace's first subscription starts with Stripe's trial, without a card. One that has no card when the trial ends is cancelled.
-
-| Variable | What it is |
-| --- | --- |
-| `MERGEPATROL_STRIPE_SECRET_KEY` | A secret or restricted key: Checkout sessions, customer portal sessions, and subscriptions (write) |
-| `MERGEPATROL_STRIPE_WEBHOOK_SECRET` | The webhook endpoint's signing secret, `whsec_…` |
-| `MERGEPATROL_STRIPE_PRICE` | The price, `price_…` |
 
 ### Analytics
 

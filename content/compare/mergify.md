@@ -15,7 +15,7 @@ against Mergify's [docs](https://docs.mergify.com/merge-queue/),
 
 | | Mergify | MergeLoop |
 | --- | --- | --- |
-| Price | Open Source $0; Free $0 for up to 5 users on private repos; Max $21 a seat a month; Enterprise custom | Public repos free; private repos $15 a seat a month after a 14-day trial; self-hosted free |
+| Price | Open Source $0; Free $0 for up to 5 users on private repos; Max $21 a seat a month; Enterprise custom | Self-hosted with no licence fee for public or private repos |
 | Configuration | `.mergify.yml`: `queue_rules`, conditions, priorities, scopes | `.mergeloop/mergeloop.yml`: label, batch size, verify commands, agent settings, extra branches |
 | Batching | `batch_size`, `batch_max_wait_time`; a failed batch is bisected | `batch_size`; a failed batch is split in half down to the PR that broke it |
 | Parallel testing | Up to 128 speculative checks | No speculative builds: one batch of up to `batch_size` PRs (8 by default) |
@@ -32,8 +32,6 @@ against Mergify's [docs](https://docs.mergify.com/merge-queue/),
   may need.
 - **Rule-heavy workflows.** If you want queue behaviour driven by conditions on labels, paths,
   authors and checks, Mergify's rules engine is built for it.
-- **Small private teams that want to pay nothing.** Mergify's free plan covers up to 5 users on
-  private repos; MergeLoop's private plan is paid after the trial.
 
 ## Where MergeLoop is the better fit
 

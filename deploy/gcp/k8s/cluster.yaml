@@ -50,36 +50,6 @@ subjects:
     name: mergepatrol
     namespace: mergepatrol
 ---
-# The orchestrator's secrets, as files named after the variables they set. Read with its own
-# identity, by the Secret Manager add-on.
-apiVersion: secrets-store.csi.x-k8s.io/v1
-kind: SecretProviderClass
-metadata:
-  name: mergepatrol
-  namespace: mergepatrol
-spec:
-  provider: gke
-  parameters:
-    secrets: |
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-database-url/versions/latest
-        path: MERGEPATROL_DATABASE_URL
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-secret-key/versions/latest
-        path: MERGEPATROL_SECRET_KEY
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-app-id/versions/latest
-        path: MERGEPATROL_GITHUB_APP_ID
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-app-private-key/versions/latest
-        path: MERGEPATROL_GITHUB_APP_PRIVATE_KEY
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-client-id/versions/latest
-        path: MERGEPATROL_GITHUB_CLIENT_ID
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-client-secret/versions/latest
-        path: MERGEPATROL_GITHUB_CLIENT_SECRET
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-webhook-secret/versions/latest
-        path: MERGEPATROL_GITHUB_WEBHOOK_SECRET
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-stripe-secret-key/versions/latest
-        path: MERGEPATROL_STRIPE_SECRET_KEY
-      - resourceName: projects/__PROJECT__/secrets/mergepatrol-stripe-webhook-secret/versions/latest
-        path: MERGEPATROL_STRIPE_WEBHOOK_SECRET
----
 apiVersion: v1
 kind: Service
 metadata:

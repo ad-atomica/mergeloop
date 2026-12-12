@@ -14,8 +14,7 @@ use axum::routing::{MethodFilter, MethodRouter, on};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    AppState, api, auth, billing, builds, changelog, mcp, need, oauth, review, review_stats, v1,
-    webhook,
+    AppState, api, auth, builds, changelog, mcp, need, oauth, review, review_stats, v1, webhook,
 };
 
 pub(crate) struct Route {
@@ -66,7 +65,7 @@ pub(crate) enum Ty {
 
 /// A path parameter, the argument it is, and the argument's schema. `{owner}/{name}` is one
 /// argument: `repo`.
-pub(crate) static PATH_ARGS: [(&str, &str, Ty, &str); 6] = [
+pub(crate) static PATH_ARGS: [(&str, &str, Ty, &str); 5] = [
     (
         "id",
         "workspace",
@@ -80,12 +79,6 @@ pub(crate) static PATH_ARGS: [(&str, &str, Ty, &str); 6] = [
         "provider",
         Ty::Str,
         "The model provider, as `get_settings` lists them.",
-    ),
-    (
-        "login",
-        "login",
-        Ty::Str,
-        "The GitHub login the seat is for.",
     ),
     (
         "build",
@@ -156,7 +149,6 @@ pub(crate) static ROUTES: &[Route] = &[
     route!(POST "/webhooks/github",
         webhook::receive.layer(DefaultBodyLimit::max(webhook::MAX_BODY_BYTES)),
         Agent::Exempt("GitHub calls it.")),
-    route!(POST "/webhooks/stripe", billing::webhook, Agent::Exempt("Stripe calls it.")),
     route!(POST "/mcp", mcp::post, Agent::Exempt("The MCP server itself.")),
     route!(GET "/mcp", mcp::get, Agent::Exempt("The MCP server itself.")),
     route!(GET "/.well-known/oauth-protected-resource", oauth::resource, Agent::Exempt(OAUTH)),
@@ -205,14 +197,14 @@ pub(crate) static ROUTES: &[Route] = &[
         "Turns a repo's queue on or off, over what its config file says, or back to following the file. Needs admin access to the repo, with a MergeLoop sign-in or a GitHub token.",
         opt("enabled", Ty::Bool, "`true` on, `false` off. Without it, the repo follows its config file."))),
     route!(GET "/api/w/{id}/repos/{owner}/{name}/pulls/{number}/status", api::pull_status, tool!("pull_status", Reads,
-        "Where a PR is, as `GET /api/v1/repos/{owner}/{name}/pulls/{number}` says it: whether the repo's queue runs (`mergeloop`, with `hold` when any PR queued there now goes on hold, and `missing_key` when the workspace has no model key for the agent's tasks), the PR's place in the queue (`queue`, null when it is not queued, with its `stage` and a typed `hold` while held), how it last left the queue (`merged` or `ejected`), its dashboard link (`url`), and its latest queue events, newest first. A `rerun-passed` event names each failed job that passed when the queue ran it again, with its failed attempt's page, and whether one of its steps failed (a test failure) or none did (an infrastructure failure, as a lost runner).")),
+        "Where a PR is, as `GET /api/v1/repos/{owner}/{name}/pulls/{number}` says it: whether the repo's queue runs (`mergeloop`, with `missing_key` when the workspace has no model key for the agent's tasks), the PR's place in the queue (`queue`, null when it is not queued, with its `stage` and a typed `hold` while held), how it last left the queue (`merged` or `ejected`), its dashboard link (`url`), and its latest queue events, newest first. A `rerun-passed` event names each failed job that passed when the queue ran it again, with its failed attempt's page, and whether one of its steps failed (a test failure) or none did (an infrastructure failure, as a lost runner).")),
     route!(GET "/api/w/{id}/repos/{owner}/{name}/pulls/{number}/next", need::next_need, tool!("next_need", Reads,
         "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it went over its turns, or a human reviews the PR), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run). `brief` says what to do, and `then` the command to run once done. Pass the need's `id` back as `after`, with a `wait`, and the call waits until there is a newer need, or answers `wait`. `exit_code` is the `mergeloop` CLI's for it.",
         opt("after", Ty::Str, "The `id` of the need you saw last. Without it, the need as it is now."),
         opt("wait", Ty::Int, "How many seconds to wait for a need newer than `after`, up to 50. Default 0."),
         opt("for_daemon", Ty::Bool, "The brief is for an agent that `mergeloop daemon` runs on a PR it built: it changes files only, and ends with the replies and resolutions the daemon posts as the App's bot once it has pushed. Default false."))),
     route!(PUT "/api/w/{id}/repos/{owner}/{name}/pulls/{number}/queue", api::queue_pull, tool!("queue_pull", Writes,
-        "Queue a PR to merge: MergeLoop rebases it unless it can merge as it is with its checks passed, tests it, and merges it once its checks pass. On a queued PR, changes its priority only when `priority` is given. Refuses a PR that is merged or closed. Queuing one PR of a stack queues the whole stack. Returns `message`, which says when the PR goes on hold (as without a subscription), when the queue has yet to take the PR, or what the agent cannot do for want of a model key, and the repo's status (`mergeloop`) as `pull_status` reads it. Needs triage access to the repo.",
+        "Queue a PR to merge: MergeLoop rebases it unless it can merge as it is with its checks passed, tests it, and merges it once its checks pass. On a queued PR, changes its priority only when `priority` is given. Refuses a PR that is merged or closed. Queuing one PR of a stack queues the whole stack. Returns `message`, which says when the PR goes on hold, when the queue has yet to take the PR, or what the agent cannot do for want of a model key, and the repo's status (`mergeloop`) as `pull_status` reads it. Needs triage access to the repo.",
         opt("priority", Ty::Bool, "true puts it at the front of the queue, false takes it off the front. Left out, a queued PR keeps its priority and a new one has none."))),
     route!(DELETE "/api/w/{id}/repos/{owner}/{name}/pulls/{number}/queue", api::dequeue_pull, tool!("dequeue_pull", Writes,
         "Take a PR, and its stack if it is in one, out of the queue. Cancels its run. Needs triage access to the repo.")),
@@ -296,14 +288,6 @@ pub(crate) static ROUTES: &[Route] = &[
         arg("claim", Ty::Int, "The `claim` that `claim_build` gave."),
         opt("daemon", Ty::Str, "The `daemon` you claimed it with, if you gave one."),
         arg("standing", Ty::OneOf(&["landing", "waiting", "merged"]), "How the PR stands."))),
-    route!(GET "/api/w/{id}/billing", billing::billing, tool!("get_billing", Reads,
-        "The workspace's plan: trial or subscription, its seats, and the price. Null when self-hosted. Needs a MergeLoop sign-in.")),
-    route!(POST "/api/w/{id}/billing/checkout", billing::checkout, tool!("start_checkout", Writes,
-        "A Stripe checkout page to subscribe the workspace, for the user to open. Needs a MergeLoop sign-in.")),
-    route!(POST "/api/w/{id}/billing/portal", billing::portal, tool!("open_billing_portal", Writes,
-        "A Stripe page where the user manages the workspace's subscription. Needs a MergeLoop sign-in.")),
-    route!(DELETE "/api/w/{id}/billing/seats/{login}", billing::free_seat, tool!("free_seat", Destroys,
-        "Frees a seat. The subscription drops it at its next period. Needs a MergeLoop sign-in.")),
 ];
 
 pub(crate) fn router() -> Router<AppState> {

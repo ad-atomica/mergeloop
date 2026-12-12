@@ -4,10 +4,10 @@
 # cloudbuild.yaml, as its service account, with the images it built.
 #
 #   PROJECT=mergepatrol REGION=us-west1 PUBLIC_URL=https://mergeloop.ai \
-#     JOB_IMAGE=... ORCHESTRATOR_IMAGE=... POSTHOG_KEY=... STRIPE_PRICE=... deploy/gcp/deploy.sh
+#     JOB_IMAGE=... ORCHESTRATOR_IMAGE=... POSTHOG_KEY=... deploy/gcp/deploy.sh
 set -euo pipefail
 : "${PROJECT:?}" "${REGION:?}" "${PUBLIC_URL:?}" "${JOB_IMAGE:?}" "${ORCHESTRATOR_IMAGE:?}"
-: "${POSTHOG_KEY:?}" "${STRIPE_PRICE:?}"
+: "${POSTHOG_KEY:?}"
 HOST=${PUBLIC_URL#https://}
 
 gcloud container clusters get-credentials mergepatrol --project="$PROJECT" --location="$REGION"
@@ -19,7 +19,7 @@ manifest() {
   sed -e "s#__PROJECT__#$PROJECT#g" -e "s#__REGION__#$REGION#g" -e "s#__PUBLIC_URL__#$PUBLIC_URL#g" \
     -e "s#__HOST__#$HOST#g" \
     -e "s#__JOB_IMAGE__#$JOB_IMAGE#g" -e "s#__ORCHESTRATOR_IMAGE__#$ORCHESTRATOR_IMAGE#g" \
-    -e "s#__POSTHOG_KEY__#$POSTHOG_KEY#g" -e "s#__STRIPE_PRICE__#$STRIPE_PRICE#g" \
+    -e "s#__POSTHOG_KEY__#$POSTHOG_KEY#g" \
     -e "s#__SQUID_CONF_HASH__#$SQUID_CONF_HASH#g" \
     "$(dirname "$0")/k8s/$1.yaml"
 }

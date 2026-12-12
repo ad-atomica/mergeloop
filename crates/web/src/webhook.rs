@@ -454,7 +454,6 @@ mod tests {
             enabled,
             has_config: false,
             config_error: None,
-            private: None,
             agent: Vec::new(),
         };
         let queue = |l: &str| Off::NoConfig(l.into());

@@ -83,10 +83,8 @@ Nothing about your CI has to change. The batch is tested on a draft pull request
 
 ## What it costs
 
-Hosted MergeLoop is free on public repositories. Private repositories are $15 per seat per month
-after a 14-day trial that needs no card, where a seat is a developer whose pull request joined a
-private repository's queue. If you were self-hosting bors, self-hosting MergeLoop costs no
-licence fee either: it is Apache-2.0, `docker compose up` starts it, and production jobs run in
+You can self-host this fork on public or private repositories under Apache-2.0.
+`docker compose up` starts it, and production jobs run in
 gVisor sandboxes on a host you control.
 
 ## FAQ

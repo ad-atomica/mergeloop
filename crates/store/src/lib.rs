@@ -1,12 +1,10 @@
 //! Persistence, in Postgres. Migrations are in `migrations/`, embedded, and run at startup.
 
-mod billing;
 mod build;
 mod github;
 mod review;
 mod vault;
 
-pub use billing::{BillingStore, FairUse, Subscription, Unsynced};
 pub use build::{
     Build, BuildSettings, BuildStatus, BuildStore, Claimed, Holder, IssueTask, Stage, Standing,
     SyncStart,
@@ -184,7 +182,7 @@ pub trait Store: ReadCache + ReviewStore {
         summary: &PrSummary,
     ) -> Result<Option<StepTimes>>;
     /// Those of `prs` that the build lane opened, each with the developer who holds its build,
-    /// or held it last: a built PR is theirs, for seats and history.
+    /// or held it last: the queue history attributes a built PR to that developer.
     async fn builders(
         &self,
         installation_id: u64,
@@ -301,12 +299,11 @@ pub trait Store: ReadCache + ReviewStore {
         repo: &RepoName,
         error: Option<&str>,
     ) -> Result<()>;
-    /// What the queue read of the repo: whether it is private, and the tasks its agent runs.
+    /// What the queue read of the repo: the tasks its agent runs.
     async fn set_repo_read(
         &self,
         installation_id: u64,
         repo: &RepoName,
-        private: bool,
         agent: &[AgentTask],
     ) -> Result<()>;
 
@@ -439,8 +436,6 @@ pub struct RepoState {
     pub has_config: bool,
     /// Why the queue is paused: the config file does not parse.
     pub config_error: Option<String>,
-    /// The repo is private, as the queue last read it. `None` before the queue first read it.
-    pub private: Option<bool>,
     /// The tasks the agent runs on the repo's queue, as its settings last read.
     pub agent: Vec<AgentTask>,
 }
@@ -1157,7 +1152,7 @@ impl Store for PgStore {
 
     async fn repos(&self) -> Result<Vec<RepoState>> {
         let rows = sqlx::query(
-            "SELECT repo, installation_id, enabled, has_config, config_error, private, agent
+            "SELECT repo, installation_id, enabled, has_config, config_error, agent
              FROM repos ORDER BY installation_id, repo",
         )
         .fetch_all(&self.pool)
@@ -1177,7 +1172,6 @@ impl Store for PgStore {
                     enabled: row.get("enabled"),
                     has_config: row.get("has_config"),
                     config_error: row.get("config_error"),
-                    private: row.get("private"),
                     agent: agent_tasks(&row),
                 })
             })
@@ -1186,7 +1180,7 @@ impl Store for PgStore {
 
     async fn repo_state(&self, installation_id: u64, repo: &RepoName) -> Result<Option<RepoState>> {
         let row = sqlx::query(
-            "SELECT enabled, has_config, config_error, private, agent FROM repos
+            "SELECT enabled, has_config, config_error, agent FROM repos
              WHERE installation_id = $1 AND repo = $2",
         )
         .bind(installation_id as i64)
@@ -1199,7 +1193,6 @@ impl Store for PgStore {
             enabled: row.get("enabled"),
             has_config: row.get("has_config"),
             config_error: row.get("config_error"),
-            private: row.get("private"),
             agent: agent_tasks(&row),
         }))
     }
@@ -1392,18 +1385,16 @@ impl Store for PgStore {
         &self,
         installation_id: u64,
         repo: &RepoName,
-        private: bool,
         agent: &[AgentTask],
     ) -> Result<()> {
         let agent = serde_json::to_value(agent)?;
         sqlx::query(
-            "UPDATE repos SET private = $3, agent = $4
+            "UPDATE repos SET agent = $3
              WHERE installation_id = $1 AND repo = $2
-             AND (private IS DISTINCT FROM $3 OR agent <> $4)",
+             AND agent <> $3",
         )
         .bind(installation_id as i64)
         .bind(repo.to_string())
-        .bind(private)
         .bind(agent)
         .execute(&self.pool)
         .await?;
@@ -2157,7 +2148,7 @@ mod tests {
         let a = RepoName::parse("o/a").unwrap();
         store.set_has_config(9, &a, true).await.unwrap();
         let read = store.repo_state(9, &a).await.unwrap().unwrap();
-        assert_eq!((read.private, read.agent), (None, vec![]));
+        assert!(read.agent.is_empty());
 
         let agent = [
             AgentTask {
@@ -2169,9 +2160,9 @@ mod tests {
                 provider: Provider::OpenAi,
             },
         ];
-        store.set_repo_read(9, &a, true, &agent).await.unwrap();
+        store.set_repo_read(9, &a, &agent).await.unwrap();
         let read = store.repo_state(9, &a).await.unwrap().unwrap();
-        assert_eq!((read.private, read.agent), (Some(true), agent.to_vec()));
+        assert_eq!(read.agent, agent);
         assert_eq!(store.repos().await.unwrap()[0].agent, agent);
     }
 

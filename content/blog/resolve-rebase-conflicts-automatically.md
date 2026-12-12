@@ -151,9 +151,6 @@ the agent reads the failure, commits a fix on top of the pull request, and the c
 After two fixes that do not pass, or when the failure is not the pull request's to fix (a flaky
 test, an outage), the pull request is ejected rather than looped on.
 
-Public repositories are free; private ones are $15 a seat a month after a 14-day trial that needs
-no card. It is Apache-2.0 if you would rather run it yourself.
-
 ## When you should not let an agent resolve it
 
 Being clear about this is the difference between a useful tool and a liability.
@@ -182,9 +179,8 @@ Yes. Without a model key MergeLoop runs the plain `git rebase` only, ejecting on
 conflict. Some teams start there and turn the agent on for one repository at a time.
 
 **What does it cost to run?**
-The agent calls your model provider on your own API key, so you pay the provider directly. Public
-repositories are free. Private repositories are $15 per seat per month after a 14-day trial with
-no card.
+The agent calls your model provider on your own API key, so you pay the provider directly.
+Self-hosting also requires a host for the queue and its jobs.
 
 **Does it work with any CI provider?**
 Yes. There is no `merge_group` trigger to add: batches run on the `pull_request` workflows your

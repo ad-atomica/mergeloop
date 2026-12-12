@@ -227,7 +227,9 @@ impl EntryView {
         let stage = state.stage().map(StageView::from);
         let (fixes, fix_budget) = (pr.fixes, pr.fix_budget);
         let (state, detail, hold) = match state {
-            EntryState::Waiting => (EntryStateView::Waiting, None, None),
+            EntryState::Waiting | EntryState::RetiredHold { .. } => {
+                (EntryStateView::Waiting, None, None)
+            }
             EntryState::Held(reason) => (
                 EntryStateView::Held,
                 Some(reason.to_string()),
@@ -980,8 +982,8 @@ fn review_layer(e: &Entry) -> u64 {
 pub(crate) fn in_merge_order(mut entries: Vec<Entry>) -> Vec<Entry> {
     entries.sort_by_key(|e| match e.state {
         EntryState::Active => 0,
-        EntryState::Waiting if e.priority => 1,
-        EntryState::Waiting => 2,
+        EntryState::Waiting | EntryState::RetiredHold { .. } if e.priority => 1,
+        EntryState::Waiting | EntryState::RetiredHold { .. } => 2,
         EntryState::Held(_) => 3,
     });
     entries
@@ -1327,43 +1329,33 @@ impl QueuedView {
         // A recorded exit describes the PR's last run through the queue, which may predate
         // this queueing: report what it says with its timestamp rather than as a verdict on
         // the current attempt.
-        let mut message = match (status.state, &queue, &status.hold, &ejected, &merged) {
-            (_, None, _, Some(ejected), _) => {
+        let mut message = match (status.state, &queue, &ejected, &merged) {
+            (_, None, Some(ejected), _) => {
                 format!(
                     "Labeled, but it was last ejected at {}: {}.",
                     ejected.at, ejected.reason
                 )
             }
-            (_, None, _, _, Some(merged)) => {
+            (_, None, _, Some(merged)) => {
                 format!(
                     "Labeled, but it already merged at {} ({}).",
                     merged.at, merged.sha
                 )
             }
-            (RepoStateView::Off, _, _, _, _) => {
+            (RepoStateView::Off, _, _, _) => {
                 "Labeled, but MergeLoop is off on this repo: nothing merges it.".to_owned()
             }
-            (RepoStateView::Paused, _, _, _, _) => format!(
+            (RepoStateView::Paused, _, _, _) => format!(
                 "Queued, but the queue is paused: {}.",
                 status.config_error.as_deref().unwrap_or_default()
             ),
-            (RepoStateView::On, Some(entry), _, _, _) => {
-                match (&entry.state, &entry.hold, &status.hold) {
-                    (QueueStateView::Held, Some(hold), _) => {
-                        format!("Queued, but it goes on hold: {}.", hold.message)
-                    }
-                    // A repo-wide hold gates everything already queued too: a gate that
-                    // engaged after the lane caught the PR still blocks it.
-                    (_, _, Some(hold)) => {
-                        format!("Queued, but it goes on hold: {}.", hold.message)
-                    }
-                    _ => "Queued.".to_owned(),
+            (RepoStateView::On, Some(entry), _, _) => match (&entry.state, &entry.hold) {
+                (QueueStateView::Held, Some(hold)) => {
+                    format!("Queued, but it goes on hold: {}.", hold.message)
                 }
-            }
-            (RepoStateView::On, None, Some(hold), _, _) => {
-                format!("Queued, but it goes on hold: {}.", hold.message)
-            }
-            (RepoStateView::On, None, None, _, _) => {
+                _ => "Queued.".to_owned(),
+            },
+            (RepoStateView::On, None, _, _) => {
                 "Queued, waiting to join the queue on its next tick.".to_owned()
             }
         };
@@ -2750,13 +2742,13 @@ mod tests {
 
     #[test]
     fn queueing_says_what_will_hold_or_stop_the_pr() {
-        let status = |hold: Option<Hold>, missing: Option<&str>| RepoStatusView {
+        let status = |missing: Option<&str>| RepoStatusView {
             state: RepoStateView::On,
             installed: true,
             has_config: true,
             forced: None,
             config_error: None,
-            hold: hold.as_ref().map(crate::v1::HoldView::from),
+            hold: None,
             missing_key: missing.map(|m| crate::v1::MissingKeyView {
                 tasks: Vec::new(),
                 message: m.into(),
@@ -2788,22 +2780,18 @@ mod tests {
             })
         };
         assert_eq!(
-            QueuedView::new(status(None, None), waiting(), None, None).message,
+            QueuedView::new(status(None), waiting(), None, None).message,
             "Queued."
         );
         // The repo's status alone never says it joined: without a queue entry, the
         // acknowledgement says it still has to join.
         assert_eq!(
-            QueuedView::new(status(None, None), None, None, None).message,
+            QueuedView::new(status(None), None, None, None).message,
             "Queued, waiting to join the queue on its next tick."
         );
         assert_eq!(
-            QueuedView::new(status(Some(Hold::NoSubscription), None), None, None, None).message,
-            "Queued, but it goes on hold: private repos need a MergeLoop subscription."
-        );
-        assert_eq!(
             QueuedView::new(
-                status(None, None),
+                status(None),
                 queued(Some(Hold::PrepChecks {
                     waiting: vec!["check".into()]
                 })),
@@ -2815,7 +2803,7 @@ mod tests {
         );
         assert_eq!(
             QueuedView::new(
-                status(None, Some("the workspace has no key")),
+                status(Some("the workspace has no key")),
                 waiting(),
                 None,
                 None,
@@ -2826,7 +2814,7 @@ mod tests {
         // An ejection the lane recorded beats the join message: the PR is not waiting.
         assert_eq!(
             QueuedView::new(
-                status(None, None),
+                status(None),
                 None,
                 Some(crate::v1::EjectedView {
                     at: "2026-11-23T00:00:00Z".into(),
@@ -2840,7 +2828,7 @@ mod tests {
         // A recorded merge is reported the same honest way, with its timestamp.
         assert_eq!(
             QueuedView::new(
-                status(None, None),
+                status(None),
                 None,
                 None,
                 Some(crate::v1::MergedView {
@@ -2851,33 +2839,8 @@ mod tests {
             .message,
             "Labeled, but it already merged at 2026-11-23T00:00:00Z (abc123)."
         );
-        // A repo-wide hold gates everything already queued too: a gate that engaged after
-        // the lane caught the PR still blocks it.
         assert_eq!(
-            QueuedView::new(
-                status(Some(Hold::NoSubscription), None),
-                waiting(),
-                None,
-                None
-            )
-            .message,
-            "Queued, but it goes on hold: private repos need a MergeLoop subscription."
-        );
-        // The entry's own hold stays more specific than the repo-wide one.
-        assert_eq!(
-            QueuedView::new(
-                status(Some(Hold::NoSubscription), None),
-                queued(Some(Hold::PrepChecks {
-                    waiting: vec!["check".into()]
-                })),
-                None,
-                None,
-            )
-            .message,
-            "Queued, but it goes on hold: its checks are running: check."
-        );
-        assert_eq!(
-            QueuedView::degraded(status(None, None)).message,
+            QueuedView::degraded(status(None)).message,
             "Queued. Live queue status is temporarily unavailable; check the queue."
         );
     }

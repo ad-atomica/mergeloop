@@ -1103,20 +1103,12 @@ async fn a_rebase_whose_agent_runs_out_of_time_runs_again_not_ejected() {
 }
 
 #[tokio::test]
-async fn a_rebase_the_provider_will_not_run_holds_the_pr_and_runs_again_uncounted() {
-    let mut world = World::one_pr("feature.txt", "other.txt").await;
+async fn a_rebase_the_provider_will_not_run_holds_the_pr_and_runs_again() {
+    let world = World::one_pr("feature.txt", "other.txt").await;
     world.gh.with_mut(|s| {
         s.prs.get_mut(&1).unwrap().conflicting = true;
         s.repo_merge_methods = Some(vec!["rebase".into()]);
     });
-    let plans = Arc::new(Plans::default());
-    let stripe = StripeConfig {
-        secret_key: String::new(),
-        webhook_secret: String::new(),
-        price: String::new(),
-    };
-    let billing = Billing::new(plans.clone(), stripe, "https://mergeloop.test");
-    Arc::get_mut(&mut world.ctx).unwrap().billing = Some(Arc::new(billing));
     *world.agent.unavailable.lock().unwrap() = 2;
     let _drain = world.drain().await;
     let id = (1, repo(), 1);
@@ -1151,14 +1143,6 @@ async fn a_rebase_the_provider_will_not_run_holds_the_pr_and_runs_again_uncounte
     );
     assert_eq!(world.tasks(), [Task::Rebase, Task::Rebase, Task::Rebase]);
     assert!(!world.did(1, "ejected"), "{:?}", world.kinds(1));
-    let counted = plans
-        .fair_use
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|(f, _)| *f == FairUse::Job)
-        .count();
-    assert_eq!(counted, 1, "only the job the provider ran is counted");
 }
 
 #[tokio::test]

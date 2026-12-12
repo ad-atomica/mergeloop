@@ -11,7 +11,6 @@ use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use futures_util::future::try_join_all;
 use mergepatrol_analytics::{Analytics, Exit, QueuedPr};
-use mergepatrol_billing::Billing;
 use mergepatrol_core::{
     BatchStep, BuiltBatch, CHECKS_MISSING_FOR, CHECKS_TIMEOUT, Candidate, CheckFailure, ConfigPath,
     EjectReason, EntryState, Event, Hold, Job, Labels, Lane, LaneChange, LayerHead, PendingMerge,
@@ -19,8 +18,8 @@ use mergepatrol_core::{
     ReviewStatus, SpendTask, Transition, body_closing_commit_issues,
 };
 use mergepatrol_executor::protocol::{
-    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobResult, JobSpec, MAX_BUNDLE_BYTES,
-    ResolverSpec, Task, Update,
+    ApiAccess, BUNDLE_FILE, JobEvent, JobOutcome, JobSpec, MAX_BUNDLE_BYTES, ResolverSpec, Task,
+    Update,
 };
 use mergepatrol_executor::proxy::{Api, ApiProxy, Credential, Granted, REQUESTS_PER_JOB};
 use mergepatrol_executor::{AgentTimedOut, AgentUnavailable, Executor, TimedOut};
@@ -77,8 +76,6 @@ const PIN_WAIT: Duration = Duration::from_secs(5 * 60);
 /// How long the reads of GitHub that the queue no longer makes stay: a repo turned off, a commit
 /// long merged.
 const GITHUB_READS_FOR: Duration = Duration::from_secs(24 * 60 * 60);
-/// How often each subscription's seats are brought in line with Stripe.
-const SYNC_SEATS_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Ctx {
     pub config: Config,
@@ -98,8 +95,6 @@ pub struct Ctx {
     pub job_errors: JobErrors,
     /// When the queue first saw each fork PR it has no pin for yet.
     pub unpinned: Unpinned,
-    /// Hosted: holds PRs over the plan's limits, and bills private repos. `None` self-hosted.
-    pub billing: Option<Arc<Billing>>,
     /// Wakes the review worker: a tick started a review.
     pub reviews: Notify,
     /// Each repo's git cache, which the lane and the agent's jobs off it share.
@@ -287,7 +282,7 @@ impl Prs {
 }
 
 /// The developers behind the repo's PRs that the build lane opened, by PR. The App opens a built
-/// PR, so GitHub has the App's bot as its author: for seats and history it is the PR of the
+/// PR, so GitHub has the App's bot as its author: in the queue history it is the PR of the
 /// developer who holds its build when the count is made.
 #[derive(Default)]
 struct Builders(HashMap<PrNumber, String>);
@@ -370,7 +365,6 @@ pub async fn lead(ctx: Arc<Ctx>, store: Arc<PgStore>, mut stop: watch::Receiver<
                     Spawned::spawn(supervise(ctx.clone(), alive.clone()), &alive),
                     Spawned::spawn(discover(ctx.clone()), &alive),
                     Spawned::spawn(prune(ctx.clone()), &alive),
-                    Spawned::spawn(sync_seats(ctx.clone()), &alive),
                     Spawned::spawn(crate::redeliver::redeliver(ctx.clone()), &alive),
                     Spawned::spawn(crate::review::run(ctx.clone(), alive.clone()), &alive),
                 );
@@ -433,29 +427,7 @@ async fn prune(ctx: Arc<Ctx>) {
             Ok(n) => tracing::info!(jobs = n, "deleted old job outputs"),
             Err(e) => tracing::warn!(error = %format!("{e:#}"), "could not delete old job outputs"),
         }
-        if let Some(billing) = &ctx.billing {
-            match billing.prune(now).await {
-                Ok(n) => tracing::info!(rows = n, "deleted old fair-use counts"),
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "could not delete fair-use counts")
-                }
-            }
-        }
         tokio::time::sleep(PRUNE_EVERY).await;
-    }
-}
-
-/// Bills each subscription for its seats, every `SYNC_SEATS_EVERY`. One that fails goes again
-/// next time.
-async fn sync_seats(ctx: Arc<Ctx>) {
-    let Some(billing) = &ctx.billing else {
-        return;
-    };
-    loop {
-        if let Err(e) = billing.sync().await {
-            tracing::warn!(error = %format!("{e:#}"), "could not bill seats in Stripe");
-        }
-        tokio::time::sleep(SYNC_SEATS_EVERY).await;
     }
 }
 
@@ -785,7 +757,6 @@ struct RepoRead {
     units: Vec<Unit>,
     /// The repo's lanes as saved, each with its trunk.
     lanes: Vec<(String, Lane)>,
-    gate: Option<mergepatrol_billing::Hold>,
     builders: Builders,
 }
 
@@ -941,13 +912,6 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
     let builders = Builders::read(ctx, installation, repo, &seen).await?;
     ctx.prs
         .update(installation, repo, &saved, &layers, &builders);
-    let gate = match &ctx.billing {
-        Some(b) => {
-            b.gate(installation, &repo.owner, snap.private, unix_now())
-                .await?
-        }
-        None => None,
-    };
     let saved = ctx.store.review_settings(installation).await?;
     let mut review = saved.clone().unwrap_or_default().with(&settings.review);
     // On by default, but a review needs the workspace's model key: without one, a workspace
@@ -963,8 +927,7 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
             .await?
             .is_some();
     }
-    // For the status to tell before a PR is queued: whether the billing gate covers the repo,
-    // and which keys the agent's tasks need.
+    // For the status to tell before a PR is queued: which keys the agent needs.
     let agent: Vec<AgentTask> = [
         (SpendTask::Rebase, true),
         (SpendTask::Fix, settings.fix_ci.allowed() > 0),
@@ -977,16 +940,13 @@ async fn read_repo(ctx: &Ctx, gh: &dyn GitHub, repo: &RepoName) -> Result<Option
         provider: settings.agent.model(task).0,
     })
     .collect();
-    ctx.store
-        .set_repo_read(installation, repo, snap.private, &agent)
-        .await?;
+    ctx.store.set_repo_read(installation, repo, &agent).await?;
     Ok(Some(RepoRead {
         settings,
         review,
         snap,
         units,
         lanes,
-        gate,
         builders,
     }))
 }
@@ -1522,10 +1482,8 @@ async fn sync_lane(
         snap,
         settings,
     } = at;
-    let installation = key.installation_id;
     let repo = &key.repo;
     let trunk = key.trunk.as_str();
-    let gate = read.gate.clone();
     let labels = settings.labels();
     let units: Vec<&Unit> = units
         .iter()
@@ -1561,9 +1519,7 @@ async fn sync_lane(
                 }
             }
         }
-        let hold = if let Some(gate) = &gate {
-            Some(gate.reason.clone())
-        } else if unit.base != trunk {
+        let hold = if unit.base != trunk {
             Some(no_queue(&unit.base, &read.snap.default_branch, settings))
         } else if let Some(draft) = unit.hold_reason().filter(|h| *h.innermost() == Hold::Draft) {
             Some(draft)
@@ -1668,12 +1624,6 @@ async fn sync_lane(
     let prs_of = |n: PrNumber| prs_of.get(&n).cloned().unwrap_or(vec![n]);
     // A PR still in the queue, in another entry, has not left it.
     let queued: HashSet<PrNumber> = candidates.iter().flat_map(|c| prs_of(c.number)).collect();
-    let getting_ready: HashSet<PrNumber> = lane
-        .entries
-        .iter()
-        .filter(|e| matches!(&e.state, EntryState::Held(h) if h.of_prep()))
-        .map(|e| e.number)
-        .collect();
     // Each entry's PRs before the sync: a stack's layers join and leave it while it stays.
     let before: HashMap<PrNumber, Vec<PrNumber>> =
         lane.entries.iter().map(|e| (e.number, e.prs())).collect();
@@ -1681,21 +1631,12 @@ async fn sync_lane(
     let mut comments: Vec<(PrNumber, String)> = Vec::new();
     for change in lane.sync(&candidates) {
         let (number, kind, message, comment) = match change {
-            LaneChange::Enqueued(n) => {
-                if let Some(b) = &ctx.billing {
-                    let unit = units.iter().find(|u| u.number == n);
-                    let authors = unit.map(|u| u.authors(&read.builders));
-                    let authors = authors.unwrap_or_default();
-                    b.queued(installation, snap.private, &authors, unix_now())
-                        .await?;
-                }
-                (
-                    n,
-                    "enqueued",
-                    "added to the queue".to_owned(),
-                    Some(ENQUEUED.to_owned()),
-                )
-            }
+            LaneChange::Enqueued(n) => (
+                n,
+                "enqueued",
+                "added to the queue".to_owned(),
+                Some(ENQUEUED.to_owned()),
+            ),
             LaneChange::Dequeued { number, .. } => {
                 ctx.job_errors.clear(key, number);
                 let left = exit_left(ctx, gh, key, &prs_of(number)).await?;
@@ -1706,25 +1647,27 @@ async fn sync_lane(
                 comment_left(gh, repo, &labels.trigger, &left).await;
                 continue;
             }
-            LaneChange::Held { number, reason } => {
-                let comment = match &gate {
-                    Some(g) if g.reason == reason => Some(g.comment.clone()),
-                    // The agent's review, and a human's answer to it, are on the PR already. How
-                    // many comments are unresolved is not: it says so as the count changes. Nor
-                    // is a review that failed before it could post one.
-                    _ if reason.of_review()
-                        && !matches!(
-                            reason.innermost(),
-                            Hold::UnresolvedThreads { .. } | Hold::ReviewFailed
-                        ) =>
-                    {
-                        None
-                    }
+            LaneChange::Held {
+                number,
+                reason,
+                previous,
+            } => {
+                // Reviews already explain themselves on GitHub, except when a review failed
+                // before posting or the number of unresolved comments changed.
+                // A retired hold's standing comment must also be replaced on upgrade.
+                let comment = if !matches!(previous, EntryState::RetiredHold { .. })
+                    && reason.of_review()
+                    && !matches!(
+                        reason.innermost(),
+                        Hold::UnresolvedThreads { .. } | Hold::ReviewFailed
+                    ) {
+                    None
+                } else if reason.of_prep() {
                     // Once as it starts: each step after shows on the dashboard.
-                    _ if reason.of_prep() => {
-                        (!getting_ready.contains(&number)).then(|| GETTING_READY.to_owned())
-                    }
-                    _ => Some(on_hold(&reason)),
+                    (!matches!(previous, EntryState::Held(h) if h.of_prep()))
+                        .then(|| GETTING_READY.to_owned())
+                } else {
+                    Some(on_hold(&reason))
                 };
                 (number, "held", reason.to_string(), comment)
             }
@@ -1762,7 +1705,7 @@ async fn sync_lane(
             record_all(ctx, key, &joined, "enqueued", "added to the queue").await?;
             // A stack entry's standing comment covers its existing layers, but newly joined
             // layers may still show a stale pre-stack comment. Refresh those layers directly.
-            if let Some(comment) = standing(&e.state, gate.as_ref()) {
+            if let Some(comment) = standing(&e.state) {
                 joined_comments.push((joined, comment));
             }
         }
@@ -1830,21 +1773,6 @@ impl Unit {
     /// queued, so a layer without it had it taken off by a person.
     fn has_label(&self, label: &str) -> bool {
         self.layers.iter().all(|pr| pr.has_label(label))
-    }
-
-    /// The people whose PRs it has: who opened them, or the developer behind a PR the lane
-    /// built. No App, nor a deleted account.
-    fn authors(&self, builders: &Builders) -> Vec<String> {
-        let mut authors: Vec<String> = self
-            .layers
-            .iter()
-            .filter_map(|pr| builders.summary(pr).author)
-            .filter(|a| !a.bot)
-            .map(|a| a.login)
-            .collect();
-        authors.sort();
-        authors.dedup();
-        authors
     }
 
     /// Why GitHub would not merge it yet: a stack waits for every layer.
@@ -2606,14 +2534,11 @@ async fn resume_merge(
 }
 
 /// What the comment of a PR that joins an entry in `state` says: where the entry stands.
-fn standing(state: &EntryState, gate: Option<&mergepatrol_billing::Hold>) -> Option<String> {
+fn standing(state: &EntryState) -> Option<String> {
     match state {
-        EntryState::Waiting => Some(ENQUEUED.to_owned()),
-        EntryState::Held(h) => Some(match gate {
-            Some(g) if g.reason == *h => g.comment.clone(),
-            _ if h.of_prep() => GETTING_READY.to_owned(),
-            _ => on_hold(h),
-        }),
+        EntryState::Waiting | EntryState::RetiredHold { .. } => Some(ENQUEUED.to_owned()),
+        EntryState::Held(h) if h.of_prep() => Some(GETTING_READY.to_owned()),
+        EntryState::Held(h) => Some(on_hold(h)),
         EntryState::Active => None,
     }
 }
@@ -4237,29 +4162,6 @@ async fn settle_reviews(
     Ok(())
 }
 
-/// Runs `job`, counted toward the workspace's fair use from its start, on a repo that is
-/// `private` or not: jobs that start at once cannot pass the hour's limit together, and one
-/// dropped as it runs still counts. One whose agent the model provider would not run did no
-/// work, so its count is taken back: an outage or a key out of credit would otherwise use up the
-/// hour's jobs on its retries.
-pub(crate) async fn counted(
-    ctx: &Ctx,
-    installation_id: u64,
-    private: bool,
-    job: impl Future<Output = Result<JobResult>>,
-) -> Result<JobResult> {
-    let Some(billing) = &ctx.billing else {
-        return job.await;
-    };
-    let at = unix_now();
-    billing.job(installation_id, private, at).await?;
-    let ran = job.await?;
-    if let JobOutcome::Unavailable { .. } = ran.outcome {
-        billing.job_not_run(installation_id, private, at).await?;
-    }
-    Ok(ran)
-}
-
 /// Whether a rebase job's agent resolved a conflict: what it wrote needs a review.
 fn agent_resolved(events: &[JobEvent]) -> bool {
     let resolved = SpendTask::Rebase.event_kind(true);
@@ -4282,17 +4184,16 @@ impl JobSandbox<'_> {
         job_id: &str,
         spec: &JobSpec,
         out: &Path,
-        private: bool,
     ) -> Result<Vec<JobEvent>> {
         let ctx = self.ctx;
         let _ = tokio::fs::remove_dir_all(out).await;
         record(ctx, key, number, "job", job_id).await?;
-        let job = counted(ctx, key.installation_id, private, async {
+        let job = async {
             ctx.executor
                 .run(job_id, spec, out)
                 .await
                 .context("the job failed")
-        });
+        };
         let head = (spec.head_ref.as_str(), spec.head_sha.as_str());
         let result = ctx.jobs.run(self.gh, key, number, head, job).await?;
         for e in &result.events {
@@ -4399,7 +4300,7 @@ impl JobSandbox<'_> {
             return Ok(Event::FixFailed(why));
         }
         let fixed = async {
-            self.run_sandboxed(key, pr.number, &job_id, &spec, &out, snap.private)
+            self.run_sandboxed(key, pr.number, &job_id, &spec, &out)
                 .await?;
             let _cache = ctx.caches.lock(repo).await;
             if !self.may_publish(at, unit, &heads).await? {
@@ -4793,7 +4694,7 @@ impl JobSandbox<'_> {
                 false => Update::Rebase,
             };
             let ran = self
-                .run_sandboxed(key, pr.number, &job_id, &spec, &out, snap.private)
+                .run_sandboxed(key, pr.number, &job_id, &spec, &out)
                 .await;
             let events = match ran {
                 // A replay of a long history can outlast the job: a merge does not replay it.
@@ -4804,7 +4705,7 @@ impl JobSandbox<'_> {
                     // The timed-out job revoked its token once it fetched.
                     spec.token = gh.read_token(&key.repo).await?;
                     let job_id = format!("{job_id}-merge");
-                    self.run_sandboxed(key, pr.number, &job_id, &spec, &out, snap.private)
+                    self.run_sandboxed(key, pr.number, &job_id, &spec, &out)
                         .await?
                 }
                 ran => ran?,

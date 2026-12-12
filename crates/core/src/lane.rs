@@ -114,6 +114,11 @@ pub struct Review {
 pub enum EntryState {
     Waiting,
     Held(Hold),
+    /// A saved plan hold. Keep its wire form until sync replaces the old GitHub comment.
+    #[serde(rename = "Held")]
+    RetiredHold {
+        kind: String,
+    },
     Active,
 }
 
@@ -129,6 +134,7 @@ enum SavedState {
 #[serde(untagged)]
 enum SavedHold {
     Typed(Hold),
+    OtherKind { kind: String },
     Text(serde::de::IgnoredAny),
 }
 
@@ -137,8 +143,12 @@ impl From<SavedState> for EntryState {
         match saved {
             SavedState::Waiting => EntryState::Waiting,
             SavedState::Held(SavedHold::Typed(hold)) => EntryState::Held(hold),
-            // Its hold had no type yet: the next sync holds it again, with one.
-            SavedState::Held(SavedHold::Text(_)) => EntryState::Waiting,
+            SavedState::Held(SavedHold::OtherKind { kind })
+                if matches!(kind.as_str(), "no_subscription" | "fair_use_limit") =>
+            {
+                EntryState::RetiredHold { kind }
+            }
+            SavedState::Held(_) => EntryState::Waiting,
             SavedState::Active => EntryState::Active,
         }
     }
@@ -148,7 +158,9 @@ impl EntryState {
     /// `None` for a PR on hold for what is no stage, as a draft.
     pub fn stage(&self) -> Option<Stage> {
         match self {
-            EntryState::Waiting | EntryState::Active => Some(Stage::Lane),
+            EntryState::Waiting | EntryState::Active | EntryState::RetiredHold { .. } => {
+                Some(Stage::Lane)
+            }
             EntryState::Held(hold) => match hold.innermost() {
                 Hold::PrepRebasing => Some(Stage::Rebase),
                 Hold::PrepChecks { .. } | Hold::PrepFixing => Some(Stage::Checks),
@@ -229,6 +241,7 @@ pub enum LaneChange {
     /// A waiting PR went on hold, or its reason changed.
     Held {
         number: PrNumber,
+        previous: EntryState,
         reason: Hold,
     },
     /// A held PR can merge again, and waits in its place.
@@ -337,10 +350,11 @@ impl Lane {
                     if e.state == EntryState::Active || e.state == hold_state(c) {
                         continue;
                     }
-                    e.state = hold_state(c);
+                    let previous = std::mem::replace(&mut e.state, hold_state(c));
                     changes.push(match &c.hold {
                         Some(reason) => LaneChange::Held {
                             number: c.number,
+                            previous,
                             reason: reason.clone(),
                         },
                         None => LaneChange::Released(c.number),
@@ -361,6 +375,7 @@ impl Lane {
                     if let Some(reason) = &c.hold {
                         changes.push(LaneChange::Held {
                             number: c.number,
+                            previous: EntryState::Waiting,
                             reason: reason.clone(),
                         });
                     }
@@ -588,16 +603,37 @@ mod tests {
             hold: Some(reason),
             ..c(1)
         };
-        let report = |reason: Hold| LaneChange::Held { number: 1, reason };
+        let report = |previous, reason| LaneChange::Held {
+            number: 1,
+            previous,
+            reason,
+        };
         assert_eq!(
             lane.sync(&[held(Hold::Draft)]),
-            [LaneChange::Enqueued(1), report(Hold::Draft)]
+            [
+                LaneChange::Enqueued(1),
+                report(EntryState::Waiting, Hold::Draft)
+            ]
         );
         assert!(lane.sync(&[held(Hold::Draft)]).is_empty());
         assert_eq!(
             lane.sync(&[held(Hold::ReviewRequired)]),
-            [report(Hold::ReviewRequired)]
+            [report(EntryState::Held(Hold::Draft), Hold::ReviewRequired)]
         );
+    }
+
+    #[test]
+    fn the_first_sync_releases_a_retired_hold_once() {
+        for kind in ["no_subscription", "fair_use_limit"] {
+            let state = serde_json::json!({"Held": {"kind": kind}});
+            let saved =
+                serde_json::json!({"entries": [{"number": 1, "priority": false, "state": state}]});
+            let mut lane: Lane = serde_json::from_value(saved).unwrap();
+            assert_eq!(serde_json::to_value(&lane.entries[0].state).unwrap(), state);
+            assert_eq!(lane.sync(&[c(1)]), [LaneChange::Released(1)]);
+            assert!(lane.sync(&[c(1)]).is_empty());
+            assert_eq!(lane.next(1), [1]);
+        }
     }
 
     #[test]
@@ -614,6 +650,7 @@ mod tests {
             lane.sync(&[held]),
             [LaneChange::Held {
                 number: 1,
+                previous: EntryState::Waiting,
                 reason: Hold::Draft
             }]
         );

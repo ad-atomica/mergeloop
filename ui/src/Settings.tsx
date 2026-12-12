@@ -5,21 +5,16 @@ import { capture } from "./analytics";
 import {
   deleteApiKey,
   deleteChatGptLogin,
-  fetchBilling,
   fetchBuildSettings,
   fetchRepos,
   fetchSettings,
-  freeSeat,
-  openPortal,
   pollChatGptLogin,
   setApiKey,
   setBuildSettings,
   startChatGptLogin,
-  startCheckout,
 } from "./api";
 import type { ApiKeyView } from "./api/ApiKeyView";
 import type { AppView } from "./api/AppView";
-import type { BillingView } from "./api/BillingView";
 import type { ChatGptView } from "./api/ChatGptView";
 import type { RepoSettingsView } from "./api/RepoSettingsView";
 import type { RepoView } from "./api/RepoView";
@@ -131,16 +126,11 @@ function Workspace({
     queryKey: ["settings", workspace],
     queryFn: () => fetchSettings(workspace),
   });
-  const billing = useQuery({
-    queryKey: ["billing", workspace],
-    queryFn: () => fetchBilling(workspace),
-  });
   if (!settings.data) return null;
   const queuing = repos.filter((r) => r.on);
   return (
     <div className="mx-auto max-w-6xl divide-y divide-line px-4 py-6 sm:px-6 sm:py-8">
       <h1 className="pb-6 text-xl font-semibold tracking-tight">Settings</h1>
-      {billing.data && <Billing workspace={workspace} billing={billing.data} />}
       <Section
         id="models"
         title="Model access"
@@ -248,103 +238,6 @@ function BuildLane({ workspace }: { workspace: number }) {
 
 /** A row's buttons: one height, smaller than a form's. */
 const sm = "h-8 px-3 text-[13px]";
-
-/** The plan in one line. */
-function planText(b: BillingView) {
-  const price = `$${b.pricing.price_usd}/seat/month`;
-  switch (b.access) {
-    case "new":
-      return `Private repos: free for ${b.pricing.trial_days} days, then ${price}.`;
-    case "trial": {
-      const left = b.trial_days_left ?? 0;
-      return `Free trial: ${left} ${left === 1 ? "day" : "days"} left, then ${price}.`;
-    }
-    case "subscribed":
-      return `${price}.`;
-    case "ended":
-      return "Subscription ended. Private repos are paused.";
-  }
-}
-
-function Billing({ workspace, billing }: { workspace: number; billing: BillingView }) {
-  const queryClient = useQueryClient();
-  const go = (url: string) => window.location.assign(url);
-  const checkout = useMutation({
-    mutationFn: () => startCheckout(workspace),
-    onSuccess: ({ url }) => {
-      capture("checkout started", { trial: billing.access === "new" });
-      go(url);
-    },
-  });
-  const portal = useMutation({
-    mutationFn: () => openPortal(workspace),
-    onSuccess: ({ url }) => go(url),
-  });
-  const free = useMutation({
-    mutationFn: (login: string) => freeSeat(workspace, login),
-    onSuccess: (data) => {
-      capture("seat freed");
-      queryClient.setQueryData(["billing", workspace], data);
-    },
-  });
-  const live = billing.access === "trial" || billing.access === "subscribed";
-  const n = billing.seats.length;
-
-  return (
-    <Section id="plan" title="Plan" sub={planText(billing)}>
-      <div className="rounded-lg border border-line bg-surface p-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-xs font-medium text-muted">
-            {n === 0 ? "No seats yet" : `${n} ${n === 1 ? "seat" : "seats"}`}
-          </span>
-          <span className="flex gap-2">
-            {billing.manageable && (
-              <button
-                type="button"
-                onClick={() => portal.mutate()}
-                disabled={portal.isPending}
-                className={`${secondary} ${sm}`}
-              >
-                Manage billing
-              </button>
-            )}
-            {!live && (
-              <button
-                type="button"
-                onClick={() => checkout.mutate()}
-                disabled={checkout.isPending}
-                className={`${primary} ${sm}`}
-              >
-                {billing.access === "new" ? "Start free trial" : "Subscribe"}
-              </button>
-            )}
-          </span>
-        </div>
-        {n > 0 && (
-          <ul className="mt-2 gap-6 sm:columns-2">
-            {billing.seats.map((login) => (
-              <li
-                key={login}
-                className="flex break-inside-avoid items-center justify-between border-b border-line-soft py-1.5"
-              >
-                <span className="font-mono text-[13px]">{login}</span>
-                <button
-                  type="button"
-                  onClick={() => free.mutate(login)}
-                  disabled={free.isPending}
-                  className="text-xs text-muted hover:text-bad"
-                >
-                  Remove
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        <ErrorText error={checkout.error ?? portal.error ?? free.error} />
-      </div>
-    </Section>
-  );
-}
 
 /** A provider's key in one row: whether it is set, a field for a new one, Remove and Save. */
 function KeyForm({ workspace, apiKey }: { workspace: number; apiKey: ApiKeyView }) {

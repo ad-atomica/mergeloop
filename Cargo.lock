@@ -1264,7 +1264,6 @@ dependencies = [
  "base64 0.23.1",
  "futures-util",
  "mergepatrol-analytics",
- "mergepatrol-billing",
  "mergepatrol-core",
  "mergepatrol-executor",
  "mergepatrol-git",
@@ -1293,23 +1292,6 @@ dependencies = [
  "mergepatrol-core",
  "reqwest",
  "serde_json",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "mergepatrol-billing"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "hex",
- "hmac",
- "mergepatrol-core",
- "mergepatrol-store",
- "reqwest",
- "serde_json",
- "sha2 0.11.1",
- "sqlx",
  "tokio",
  "tracing",
 ]
@@ -1435,7 +1417,6 @@ dependencies = [
  "getrandom 0.4.3",
  "hmac",
  "mergepatrol-analytics",
- "mergepatrol-billing",
  "mergepatrol-core",
  "mergepatrol-github",
  "mergepatrol-resolver",

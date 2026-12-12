@@ -40,12 +40,6 @@ pub const DOCS: &[Doc] = &[
         sections: &["Repo settings"],
     },
     Doc {
-        slug: "pricing",
-        title: "Pricing",
-        description: "MergeLoop is free on public repos. Private repos cost $15 a seat a month after a 14-day trial with no card. Self-hosting is free.",
-        sections: &["Pricing"],
-    },
-    Doc {
         slug: "mcp-and-api",
         title: "MCP server and API",
         description: "Let Claude Code, Codex or Cursor queue and review PRs through MergeLoop's MCP server, or read a PR's queue state from the JSON API.",
@@ -294,7 +288,6 @@ mod tests {
     #[test]
     fn links_point_at_the_page_or_github() {
         let all = sections();
-        assert_eq!(rewrite("#pricing", &all), "/docs/pricing#pricing");
         assert_eq!(
             rewrite("#environment-variables", &all),
             "/docs/self-hosting#environment-variables"
@@ -312,7 +305,8 @@ mod tests {
 
     #[test]
     fn headings_carry_githubs_anchors() {
-        let html = render(&DOCS[5]);
+        let doc = DOCS.iter().find(|doc| doc.slug == "self-hosting").unwrap();
+        let html = render(doc);
         assert!(html.contains("<h3 id=\"environment-variables\">"), "{html}");
         assert!(html.contains("<h2 id=\"run-it-with-an-app-you-made-yourself\">"));
     }
