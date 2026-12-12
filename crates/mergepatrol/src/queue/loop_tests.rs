@@ -609,7 +609,11 @@ impl GitHub for Fake {
             }
         }
         Ok(Checks {
-            by_name: s.checks_of(sha),
+            by_name: s
+                .checks_of(sha)
+                .into_iter()
+                .map(|(name, state)| (name, vec![state]))
+                .collect(),
             skipped: s.skipped.iter().cloned().collect(),
             workflows_running: None,
             reruns: s.reruns(sha),

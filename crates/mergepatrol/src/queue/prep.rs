@@ -351,9 +351,7 @@ pub(super) async fn hold(
             }
             CheckState::Pending => {
                 // A check that never reports, or never ends, is the lane's to eject.
-                let silent = !names
-                    .iter()
-                    .any(|n| checks.by_name.get(n) == Some(&CheckState::Pending));
+                let silent = !checks.has_pending(&names);
                 let running = match checks.workflows_running {
                     Some(running) => running,
                     None => silent && gh.workflows_running(&key.repo, sha).await?,
