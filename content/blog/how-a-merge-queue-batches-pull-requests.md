@@ -54,5 +54,5 @@ pushed, and the result must change no file the PR did not already change.
 
 ## Try it
 
-MergeLoop is free for public repos. [Sign in with GitHub](/auth/login), install the App, and
+[Sign in with GitHub](/auth/login), install the App, and
 add the `mergeloop` label to a pull request.

@@ -26,10 +26,6 @@ pub enum Hold {
         base: String,
         queues: Vec<String>,
     },
-    /// A private repo, without a subscription.
-    NoSubscription,
-    /// The public repos of the account queued too much in the last hour.
-    FairUseLimit,
     /// Getting ready off the lane: the agent resolves its conflict with the trunk.
     PrepRebasing,
     /// Getting ready off the lane: its checks run, naming the required checks still pending.
@@ -93,9 +89,7 @@ impl Hold {
             | Hold::ChangesRequested
             | Hold::WorkflowApproval
             | Hold::ForkEditsOff { .. }
-            | Hold::NoQueue { .. }
-            | Hold::NoSubscription
-            | Hold::FairUseLimit => false,
+            | Hold::NoQueue { .. } => false,
             Hold::Layer { .. } => unreachable!("innermost is no layer"),
         }
     }
@@ -159,8 +153,6 @@ impl fmt::Display for Hold {
                     queues.join(", ")
                 )
             }
-            Hold::NoSubscription => f.write_str("private repos need a MergeLoop subscription"),
-            Hold::FairUseLimit => f.write_str("over the fair-use limit of public repos"),
             Hold::PrepRebasing => f.write_str("the agent is resolving its conflict"),
             Hold::PrepChecks { waiting } if waiting.is_empty() => {
                 f.write_str("its checks are running")

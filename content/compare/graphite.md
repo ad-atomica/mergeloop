@@ -14,7 +14,7 @@ October 2026.
 
 | | Graphite merge queue | MergeLoop |
 | --- | --- | --- |
-| Price | On the Team plan ($40 a seat a month, billed annually) as a "Basic" queue, "Advanced" on Enterprise; not listed on Hobby or Starter | Public repos free; private repos $15 a seat a month after a 14-day trial; self-hosted free |
+| Price | On the Team plan ($40 a seat a month, billed annually) as a "Basic" queue, "Advanced" on Enterprise; not listed on Hobby or Starter | Self-hosted with no licence fee for public or private repos |
 | What you adopt | Graphite's review app, and its `gt` CLI for stacks | A GitHub App and a config file; review stays on GitHub |
 | Stacks | Stack-aware; a queued stack is validated in parallel | A `gh stack` stack is one queue item, merged all at once with GitHub's asynchronous merge |
 | Batching | In private beta; a failed batch is bisected or every PR isolated | On by default; a failed batch is split in half down to the PR that broke it |
@@ -38,8 +38,6 @@ October 2026.
   the stack keeps its place. See [How to merge stacked pull
   requests](/blog/merge-stacked-pull-requests).
 - **Batching you can use today on any plan,** with bisection by default.
-- **Price per seat.** $15 a month for private repos, free for public ones, against a queue that
-  starts at Graphite's $40 Team plan.
 
 ## FAQ
 

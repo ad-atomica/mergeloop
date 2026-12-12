@@ -189,8 +189,7 @@ pub enum JobOutcome {
     OverTurns {
         reason: String,
     },
-    /// The model provider would not run the agent. Not the PR's failure either, and the job did
-    /// no work: it does not count toward the workspace's fair use.
+    /// The model provider would not run the agent. The queue can retry once access is restored.
     Unavailable {
         reason: String,
     },

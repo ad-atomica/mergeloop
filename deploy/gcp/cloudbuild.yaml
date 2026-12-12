@@ -6,8 +6,6 @@ substitutions:
   _PUBLIC_URL: https://mergeloop.ai
   # The PostHog project `mergepatrol`, in the agent-labs organization. Public: browsers send it.
   _POSTHOG_KEY: phc_kw3KfV5JfjGbGjoZ4CHDNEyE4NePf8g5c5xJsJJNDtqT
-  # The live Stripe price per seat, in the product `MergeLoop`. Not secret.
-  _STRIPE_PRICE: price_1UVzi1PwOsXo1dyk78nfPqCb
   _REPO: ${_REGION}-docker.pkg.dev/${PROJECT_ID}/mergepatrol
 options:
   dynamicSubstitutions: true
@@ -54,4 +52,3 @@ steps:
       - JOB_IMAGE=${_REPO}/job:${BUILD_ID}
       - ORCHESTRATOR_IMAGE=${_REPO}/orchestrator:${BUILD_ID}
       - POSTHOG_KEY=${_POSTHOG_KEY}
-      - STRIPE_PRICE=${_STRIPE_PRICE}

@@ -25,9 +25,7 @@ use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{
-    Alive, Commits, Ctx, RESOLVER_MAX_TURNS, app_credentials, counted, job_spec, record,
-};
+use crate::queue::{Alive, Commits, Ctx, RESOLVER_MAX_TURNS, app_credentials, job_spec, record};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -558,7 +556,7 @@ impl Reviewing<'_> {
         if let Some(spent) = carried(&earlier_reviews, &budget) {
             return Err(spent.into());
         }
-        let out = run_job(ctx, gh, settings, key, r.number, &job_id, &spec)
+        let out = run_job(ctx, gh, key, r.number, &job_id, &spec)
             .await
             .map_err(|e| match e.downcast::<Reached>() {
                 Ok(Reached(limit, why)) => {
@@ -583,7 +581,6 @@ impl Reviewing<'_> {
 async fn run_job(
     ctx: &Ctx,
     gh: &Installation,
-    settings: &RepoSettings,
     key: &LaneKey,
     number: PrNumber,
     job_id: &str,
@@ -591,22 +588,15 @@ async fn run_job(
 ) -> Result<std::path::PathBuf> {
     let out = ctx.config.data_dir.join("jobs").join(job_id);
     let _ = tokio::fs::remove_dir_all(&out).await;
-    let job = async {
-        let private = match ctx.billing {
-            Some(_) => {
-                GitHub::snapshot(gh, &key.repo, &settings.labels())
-                    .await?
-                    .private
-            }
-            // Read only to count the job, and nothing counts it.
-            None => false,
-        };
-        let ran = ctx.executor.run(job_id, spec, &out);
-        counted(ctx, key.installation_id, private, ran).await
-    };
     let result = ctx
         .jobs
-        .run(gh, key, number, (&spec.head_ref, &spec.head_sha), job)
+        .run(
+            gh,
+            key,
+            number,
+            (&spec.head_ref, &spec.head_sha),
+            ctx.executor.run(job_id, spec, &out),
+        )
         .await?;
     for e in &result.events {
         record(ctx, key, number, &e.kind, &e.message).await?;
@@ -1337,7 +1327,7 @@ async fn question(ctx: &Ctx, r: ReviewRecord, q: mergepatrol_core::Question) -> 
             q.id,
             &r.head_sha[..8]
         );
-        let out = run_job(ctx, &gh, &settings, &key, r.number, &job_id, &spec).await?;
+        let out = run_job(ctx, &gh, &key, r.number, &job_id, &spec).await?;
         let text = tokio::fs::read_to_string(out.join(ANSWER_FILE))
             .await
             .context("the job wrote no answer")?;

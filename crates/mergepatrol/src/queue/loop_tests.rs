@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
-use mergepatrol_billing::{Billing, FAIR_USE_PRS, StripeConfig};
 use mergepatrol_core::{
     AgentSettings, Bar, CheckFailure, ConfigPath, ConfigText, EntryState, Finding, Judged, Kind,
     LabelSpec, Labels, Lean, Spend, Stage, Step, StepTimes, WorkspaceDefaults,
@@ -17,10 +16,9 @@ use mergepatrol_github::{
     ListedCheckRun, ListedWorkflowRun, RepoOwner, StackRef,
 };
 use mergepatrol_store::{
-    AgentTask, BillingStore, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord,
-    ExitStats, FairUse, LoginCode, PrWrite, ReadCache, RepoReads, RepoState, ReviewAnswers,
-    ReviewDone, ReviewRecord, ReviewStore, SecretRecord, Session, Slice, StepStats, Subscription,
-    Unsynced, ValueRead, Workspace,
+    AgentTask, Change, Consent, DeveloperStats, EventRecord, ExitQuery, ExitRecord, ExitStats,
+    LoginCode, PrWrite, ReadCache, RepoReads, RepoState, ReviewAnswers, ReviewDone, ReviewRecord,
+    ReviewStore, SecretRecord, Session, Slice, StepStats, ValueRead, Workspace,
 };
 
 use super::*;
@@ -51,7 +49,6 @@ struct State {
     on_merge: Option<Action>,
     /// `.mergepatrol/mergepatrol.yml` on the trunk.
     config: Option<String>,
-    private: bool,
     trunk: String,
     branches: HashMap<String, String>,
     prs: BTreeMap<PrNumber, PullRequest>,
@@ -489,7 +486,6 @@ impl GitHub for Fake {
             id: "R".into(),
             default_branch: "main".into(),
             trunk_sha: s.trunk.clone(),
-            private: s.private,
             merge_method: "merge".into(),
             merge_methods: s
                 .repo_merge_methods
@@ -1126,8 +1122,8 @@ struct Mem {
     /// The PRs the build lane opened, each with the developer who holds its build.
     builders: Mutex<Vec<(PrNumber, String)>>,
     config_error: Mutex<Option<String>>,
-    /// What the queue last read of the repo: whether it is private, and its agent's tasks.
-    repo_read: Mutex<Option<(bool, Vec<AgentTask>)>>,
+    /// What the queue last read of the repo: its agent's tasks.
+    repo_read: Mutex<Option<Vec<AgentTask>>>,
     /// The head each PR had when the trigger label went on, as the webhook told.
     label_heads: Mutex<HashMap<PrNumber, String>>,
     retry_heads: Mutex<HashMap<PrNumber, String>>,
@@ -1725,14 +1721,8 @@ impl Store for Mem {
         *self.config_error.lock().unwrap() = error.map(str::to_owned);
         Ok(())
     }
-    async fn set_repo_read(
-        &self,
-        _: u64,
-        _: &RepoName,
-        private: bool,
-        agent: &[AgentTask],
-    ) -> Result<()> {
-        *self.repo_read.lock().unwrap() = Some((private, agent.to_vec()));
+    async fn set_repo_read(&self, _: u64, _: &RepoName, agent: &[AgentTask]) -> Result<()> {
+        *self.repo_read.lock().unwrap() = Some(agent.to_vec());
         Ok(())
     }
     async fn set_label_head(
@@ -1835,7 +1825,6 @@ fn ctx(store: Arc<Mem>) -> Ctx {
             allowed_org: None,
             posthog_key: None,
             posthog_host: String::new(),
-            stripe: None,
         },
         hosted_app: None,
         vault: Arc::new(Vault::new(store.clone(), &format!("{}=", "A".repeat(43))).unwrap()),
@@ -1853,7 +1842,6 @@ fn ctx(store: Arc<Mem>) -> Ctx {
         prs: Default::default(),
         job_errors: Default::default(),
         unpinned: Default::default(),
-        billing: None,
         reviews: Default::default(),
         caches: Default::default(),
         prep: Default::default(),
@@ -3318,12 +3306,10 @@ async fn the_queue_labels_are_created_once() {
 #[tokio::test(start_paused = true)]
 async fn a_tick_keeps_what_the_status_tells_before_a_pr_is_queued() {
     let run = Run::new(Fake::new(|s| {
-        s.private = true;
         s.config = Some("version: 1\nagent:\n  overrides:\n    fix:\n      provider: openai\n      model: gpt-6.1-sol\n".into());
     }));
     run.tick().await;
-    let (private, agent) = run.store.repo_read.lock().unwrap().clone().unwrap();
-    assert!(private);
+    let agent = run.store.repo_read.lock().unwrap().clone().unwrap();
     // Without a model key, the review the workspace never chose is off: no task of the agent's.
     let tasks: Vec<_> = agent.iter().map(|t| (t.task, t.provider)).collect();
     assert_eq!(
@@ -4616,6 +4602,30 @@ async fn a_pr_ejected_while_the_lane_syncs_keeps_the_comment_that_says_why() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_review_replaces_a_retired_plan_comment_on_upgrade() {
+    let run = Run::new(Fake::new(|s| s.add_pr(1)));
+    *run.store.review_settings.lock().unwrap() = Some(ReviewSettings {
+        enabled: true,
+        ..ReviewSettings::default()
+    });
+    let saved = r#"{"entries":[{"number":1,"priority":false,"state":{"Held":{"kind":"no_subscription"}}}]}"#;
+    let key = LaneKey {
+        installation_id: 1,
+        repo: repo(),
+        trunk: "main".into(),
+    };
+    run.store
+        .save_lane(&key, &serde_json::from_str(saved).unwrap())
+        .await
+        .unwrap();
+
+    run.tick().await;
+    run.tick().await;
+    assert_eq!(run.kinds(1), ["held"]);
+    assert_eq!(comments_on(&run, 1), [on_hold(&Hold::Reviewing)]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_pr_says_it_joined_the_queue_while_its_review_runs() {
     let run = prep_run(|s| {
         s.add_pr(1);
@@ -5647,87 +5657,6 @@ async fn a_stack_with_a_pr_from_a_fork_is_ejected() {
     assert_eq!(run.labels(1), [FAILED]);
 }
 
-/// Billing in memory, as far as the queue uses it.
-#[derive(Default)]
-struct Plans {
-    subscription: Mutex<Option<Subscription>>,
-    fair_use: Mutex<Vec<(FairUse, i64)>>,
-    seats: Mutex<Vec<String>>,
-}
-
-impl Plans {
-    fn subscribe(&self) {
-        *self.subscription.lock().unwrap() = Some(Subscription {
-            customer: "cus".into(),
-            id: "sub".into(),
-            item: "si".into(),
-            status: "active".into(),
-            quantity: 1,
-            trial_end: None,
-        });
-    }
-}
-
-#[async_trait]
-impl BillingStore for Plans {
-    async fn subscription(&self, _: u64) -> Result<Option<Subscription>> {
-        Ok(self.subscription.lock().unwrap().clone())
-    }
-    async fn set_subscription(&self, _: u64, _: &Subscription) -> Result<()> {
-        unreachable!()
-    }
-    async fn set_quantity(&self, _: u64, _: u32) -> Result<()> {
-        unreachable!()
-    }
-    async fn add_seat(&self, _: u64, login: &str, _: i64) -> Result<bool> {
-        let mut seats = self.seats.lock().unwrap();
-        let new = !seats.iter().any(|s| s == login);
-        if new {
-            seats.push(login.into());
-        }
-        Ok(new)
-    }
-    async fn remove_seat(&self, _: u64, _: &str) -> Result<bool> {
-        unreachable!()
-    }
-    async fn seats(&self, _: u64) -> Result<Vec<String>> {
-        unreachable!()
-    }
-    async fn unsynced(&self) -> Result<Vec<Unsynced>> {
-        unreachable!()
-    }
-    async fn record_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
-        self.fair_use.lock().unwrap().push((kind, at));
-        Ok(())
-    }
-    async fn unrecord_fair_use(&self, _: u64, kind: FairUse, at: i64) -> Result<()> {
-        let mut rows = self.fair_use.lock().unwrap();
-        let i = rows.iter().position(|r| *r == (kind, at)).unwrap();
-        rows.remove(i);
-        Ok(())
-    }
-    async fn fair_use_since(&self, _: u64, kind: FairUse, since: i64) -> Result<u64> {
-        let rows = self.fair_use.lock().unwrap();
-        Ok(rows
-            .iter()
-            .filter(|(k, at)| *k == kind && *at >= since)
-            .count() as u64)
-    }
-    async fn prune_fair_use(&self, _: i64) -> Result<u64> {
-        unreachable!()
-    }
-}
-
-fn billed(run: &mut Run, plans: &Arc<Plans>) {
-    let stripe = StripeConfig {
-        secret_key: String::new(),
-        webhook_secret: String::new(),
-        price: String::new(),
-    };
-    let billing = Billing::new(plans.clone(), stripe, "https://mergeloop.test");
-    run.ctx.billing = Some(Arc::new(billing));
-}
-
 fn by(login: &str) -> mergepatrol_github::PrDetails {
     opened_by(login, "User")
 }
@@ -5745,64 +5674,6 @@ fn opened_by(login: &str, typename: &str) -> mergepatrol_github::PrDetails {
         "commits": null,
     }))
     .unwrap()
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_private_repo_waits_on_hold_until_subscribed() {
-    let mut run = Run::new(Fake::new(|s| {
-        s.private = true;
-        s.add_pr(1);
-        s.prs.get_mut(&1).unwrap().details = by("ada");
-    }));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
-
-    assert!(matches!(run.tick().await, Ran::Idle));
-    assert_eq!(run.kinds(1), ["enqueued", "held"]);
-    let comment = run.gh.with(|s| s.comments.last().unwrap().1.clone());
-    assert!(comment.contains("Start a free trial of 14 days"));
-    assert!(comment.contains("https://mergeloop.test/o/settings"));
-    // Its author takes a seat already, so the subscription starts with it.
-    assert_eq!(*plans.seats.lock().unwrap(), ["ada"]);
-
-    plans.subscribe();
-    run.drain().await;
-    assert_eq!(run.merged(), [1]);
-    assert_eq!(*plans.seats.lock().unwrap(), ["ada"]);
-    assert!(plans.fair_use.lock().unwrap().is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn a_public_repo_over_its_fair_use_waits_for_the_hour() {
-    let mut run = Run::new(Fake::new(|s| s.add_pr(1)));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
-    let old = unix_now() - 30 * 60;
-    plans
-        .fair_use
-        .lock()
-        .unwrap()
-        .extend((0..FAIR_USE_PRS).map(|_| (FairUse::Pr, old)));
-
-    assert!(matches!(run.tick().await, Ran::Idle));
-    assert_eq!(run.kinds(1), ["enqueued", "held"]);
-    let comment = run.gh.with(|s| s.comments.last().unwrap().1.clone());
-    assert!(comment.contains("fair-use limit"));
-
-    // The hour passes.
-    plans.fair_use.lock().unwrap().retain(|(_, at)| *at != old);
-    run.drain().await;
-    assert_eq!(run.merged(), [1]);
-    // It counted when it joined, and took no seat.
-    let kinds: Vec<FairUse> = plans
-        .fair_use
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|(k, _)| *k)
-        .collect();
-    assert_eq!(kinds, [FairUse::Pr]);
-    assert!(plans.seats.lock().unwrap().is_empty());
 }
 
 impl Run {
@@ -5825,23 +5696,15 @@ impl Run {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_built_pr_is_its_developers_for_seats_and_history() {
-    let mut run = Run::new(Fake::new(|s| {
-        s.private = true;
+async fn a_built_pr_is_its_developers_in_the_history() {
+    let run = Run::new(Fake::new(|s| {
         for n in [1, 2] {
             s.add_pr(n);
             s.prs.get_mut(&n).unwrap().details = by_the_app();
         }
     }));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
     run.built(1, "bob");
 
-    assert!(matches!(run.tick().await, Ran::Idle));
-    // The PR the lane built takes its developer's seat; a PR another App opened takes none.
-    assert_eq!(*plans.seats.lock().unwrap(), ["bob"]);
-
-    plans.subscribe();
     run.drain().await;
     assert_eq!(run.merged(), [1, 2]);
     assert_eq!(run.exit_authors(1), [Some("bob".to_owned())]);
@@ -5849,59 +5712,35 @@ async fn a_built_pr_is_its_developers_for_seats_and_history() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_developer_with_a_built_pr_and_their_own_takes_one_seat() {
-    let mut run = Run::new(Fake::new(|s| {
-        s.private = true;
-        s.add_pr(1);
-        s.prs.get_mut(&1).unwrap().details = by_the_app();
-        s.add_pr(2);
-        s.prs.get_mut(&2).unwrap().details = by("ada");
-    }));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
-    run.built(1, "ada");
-
-    run.tick().await;
-    assert_eq!(*plans.seats.lock().unwrap(), ["ada"]);
-}
-
-#[tokio::test(start_paused = true)]
 async fn a_pr_a_person_opened_stays_theirs_whatever_a_build_records() {
-    let mut run = Run::new(Fake::new(|s| {
-        s.private = true;
+    let run = Run::new(Fake::new(|s| {
         s.add_pr(1);
         s.prs.get_mut(&1).unwrap().details = by("ada");
     }));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
     run.built(1, "bob");
 
-    run.tick().await;
-    assert_eq!(*plans.seats.lock().unwrap(), ["ada"]);
+    run.drain().await;
+    assert_eq!(run.exit_authors(1), [Some("ada".to_owned())]);
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_build_taken_over_counts_for_whoever_holds_it_when_the_count_is_made() {
-    let mut run = Run::new(Fake::new(|s| {
-        s.private = true;
+async fn a_build_taken_over_before_merge_is_recorded_for_its_new_holder() {
+    let run = Run::new(Fake::new(|s| {
         s.add_pr(1);
-        s.prs.get_mut(&1).unwrap().details = by_the_app();
+        let pr = s.prs.get_mut(&1).unwrap();
+        pr.details = by_the_app();
+        pr.review_decision = Some("REVIEW_REQUIRED".into());
     }));
-    let plans = Arc::new(Plans::default());
-    billed(&mut run, &plans);
     run.built(1, "bob");
-
     run.tick().await;
-    assert_eq!(*plans.seats.lock().unwrap(), ["bob"]);
+    assert_eq!(run.kinds(1), ["enqueued", "held"]);
 
-    // Carol takes the stale claim over before the PR merges: its exit is hers, and the seat
-    // it took when it joined stays Bob's, with none added for her.
     run.built(1, "carol");
-    plans.subscribe();
+    run.gh
+        .with_mut(|s| s.prs.get_mut(&1).unwrap().review_decision = Some("APPROVED".into()));
     run.drain().await;
     assert_eq!(run.merged(), [1]);
     assert_eq!(run.exit_authors(1), [Some("carol".to_owned())]);
-    assert_eq!(*plans.seats.lock().unwrap(), ["bob"]);
 }
 
 #[tokio::test(start_paused = true)]

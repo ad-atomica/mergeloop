@@ -14,7 +14,7 @@ agent for conflicts and failed checks. Checked against Aviator's
 
 | | Aviator MergeQueue | MergeLoop |
 | --- | --- | --- |
-| Price | Team $20 a developer a month (parallel queues, batching); Scale $50 (affected targets); Enterprise custom. A free plan covers up to 3 repos; the pricing page does not say it includes MergeQueue | Public repos free; private repos $15 a seat a month after a 14-day trial; self-hosted free |
+| Price | Team $20 a developer a month (parallel queues, batching); Scale $50 (affected targets); Enterprise custom. A free plan covers up to 3 repos; the pricing page does not say it includes MergeQueue | Self-hosted with no licence fee for public or private repos |
 | Parallel testing | Parallel mode: a draft PR per queued PR, stacked on the ones ahead | No speculative builds: one batch of up to `batch_size` PRs (8 by default) |
 | Batching | A failed batch is re-queued as two halves | A failed batch is split in half down to the PR that broke it |
 | Monorepos | Affected targets, on Scale | One queue per branch; no per-target queues |

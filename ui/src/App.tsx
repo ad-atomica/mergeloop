@@ -59,7 +59,7 @@ function Screen({ session, ...theme }: { session: SessionView } & ThemeProps) {
   }
   if (session.status === "signed_out") {
     rememberPermalink();
-    return <Landing {...theme} pricing={session.pricing} />;
+    return <Landing {...theme} />;
   }
   if (session.status === "signed_in" && session.app) {
     if (session.workspaces.length > 0) return <Dashboard session={session} {...theme} />;

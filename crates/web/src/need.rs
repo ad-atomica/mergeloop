@@ -331,11 +331,9 @@ fn need(status: &PullStateView, exit: Option<&ExitRecord>) -> Need {
         | HoldReasonView::WorkflowApproval
         | HoldReasonView::ForkEditsOff
         | HoldReasonView::NoQueue
-        | HoldReasonView::NoSubscription
         | HoldReasonView::AgentUnavailable => NeedKind::Human,
         // Each lifts by itself.
-        HoldReasonView::FairUseLimit
-        | HoldReasonView::PrepRebasing
+        HoldReasonView::PrepRebasing
         | HoldReasonView::PrepChecks
         | HoldReasonView::PrepFixing
         | HoldReasonView::Reviewing => NeedKind::Wait,
@@ -403,8 +401,6 @@ fn began<'a>(hold: &HoldView, events: &'a [EventRecord]) -> Option<&'a EventReco
         | HoldReasonView::WorkflowApproval
         | HoldReasonView::ForkEditsOff
         | HoldReasonView::NoQueue
-        | HoldReasonView::NoSubscription
-        | HoldReasonView::FairUseLimit
         | HoldReasonView::PrepRebasing
         | HoldReasonView::PrepChecks
         | HoldReasonView::PrepFixing
@@ -1047,8 +1043,6 @@ mod tests {
             WorkflowApproval,
             ForkEditsOff,
             NoQueue,
-            NoSubscription,
-            FairUseLimit,
             PrepRebasing,
             PrepChecks,
             PrepFixing,

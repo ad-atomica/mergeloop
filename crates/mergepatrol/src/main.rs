@@ -17,7 +17,6 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use axum::Router;
 use mergepatrol_analytics::Analytics;
-use mergepatrol_billing::Billing;
 use mergepatrol_executor::proxy::{ApiProxy, Upstreams};
 use mergepatrol_executor::remote::{Mailbox, RemoteExecutor};
 use mergepatrol_executor::sandbox::{Kube, START_PORT, SandboxLaunch};
@@ -69,7 +68,7 @@ async fn orchestrator() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let mut config = Config::from_env()?;
+    let config = Config::from_env()?;
     tokio::fs::create_dir_all(&config.data_dir).await?;
 
     let pg = Arc::new(PgStore::connect(&config.database_url).await?);
@@ -173,10 +172,6 @@ async fn orchestrator() -> Result<()> {
         }
     };
 
-    let billing = config.stripe.take().map(|stripe| {
-        tracing::info!("billing is on");
-        Arc::new(Billing::new(pg.clone(), stripe, &config.public_url))
-    });
     let bind = config.bind;
     let analytics = Analytics::new(config.posthog_key.clone(), &config.posthog_host);
     let ctx = Arc::new(Ctx {
@@ -192,7 +187,6 @@ async fn orchestrator() -> Result<()> {
         prs: Default::default(),
         job_errors: Default::default(),
         unpinned: Default::default(),
-        billing: billing.clone(),
         reviews: Default::default(),
         caches: Default::default(),
         prep: Default::default(),
@@ -212,7 +206,6 @@ async fn orchestrator() -> Result<()> {
         wake: ctx.clone(),
         repo_defaults: ctx.config.repo_defaults.clone(),
         analytics,
-        billing,
         chatgpt: Default::default(),
         openai_upstream: ctx.config.openai_upstream.clone(),
     };

@@ -25,8 +25,7 @@ override: SwitchView | null,
  */
 config_error: string | null, 
 /**
- * Why a PR queued now goes on hold, whatever the PR, as `queue.hold` says it once it is
- * queued: `no_subscription` or `fair_use_limit`. Null when nothing about the repo holds it.
+ * Always null. Retained for clients of the versioned API.
  */
 hold: HoldView | null, 
 /**

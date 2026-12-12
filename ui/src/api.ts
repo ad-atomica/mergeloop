@@ -1,4 +1,3 @@
-import type { BillingView } from "./api/BillingView";
 import type { BuildSettingsView } from "./api/BuildSettingsView";
 import type { BuildView } from "./api/BuildView";
 import type { ChangelogEntryView } from "./api/ChangelogEntryView";
@@ -9,7 +8,6 @@ import type { ManifestForm } from "./api/ManifestForm";
 import type { ManifestRequest } from "./api/ManifestRequest";
 import type { OutcomeView } from "./api/OutcomeView";
 import type { PullStateView } from "./api/PullStateView";
-import type { RedirectView } from "./api/RedirectView";
 import type { RepoConfigView } from "./api/RepoConfigView";
 import type { RepoDefaultsView } from "./api/RepoDefaultsView";
 import type { RepoSettingsView } from "./api/RepoSettingsView";
@@ -134,19 +132,6 @@ export const setApiKey = (id: number, provider: string, value: string) =>
 
 export const deleteApiKey = (id: number, provider: string) =>
   send<SettingsView>("DELETE", w(id, `/settings/api-keys/${provider}`));
-
-/** `null` without billing, as when self-hosted. */
-export const fetchBilling = (id: number) => get<BillingView | null>(w(id, "/billing"));
-
-/** A Stripe Checkout page that subscribes the workspace. */
-export const startCheckout = (id: number) => send<RedirectView>("POST", w(id, "/billing/checkout"));
-
-/** Stripe's customer portal: the card, invoices, and cancelling. */
-export const openPortal = (id: number) => send<RedirectView>("POST", w(id, "/billing/portal"));
-
-/** Frees a developer's seat: they take one again with their next PR on a private repo. */
-export const freeSeat = (id: number, login: string) =>
-  send<BillingView>("DELETE", w(id, `/billing/seats/${encodeURIComponent(login)}`));
 
 /** Starts a sign-in to the workspace's ChatGPT plan: the user enters the code it returns. */
 export const startChatGptLogin = (id: number) =>

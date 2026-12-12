@@ -13,8 +13,8 @@ a pull request does not go through cleanly. Checked against GitHub's docs on 31 
 
 | | GitHub merge queue | MergeLoop |
 | --- | --- | --- |
-| Private repositories | Only for organizations on GitHub Enterprise Cloud | Any GitHub plan, $15 per seat a month after a 14-day trial |
-| Public repositories | Organization-owned repositories | Any public repository, free within a fair-use limit |
+| Private repositories | Only for organizations on GitHub Enterprise Cloud | Any GitHub plan |
+| Public repositories | Organization-owned repositories | Any public repository |
 | CI changes | GitHub Actions workflows must run on `merge_group`; other CI on pushes to `gh-readonly-queue/*` branches | None: batches run your existing `pull_request` workflows on a draft PR |
 | How to queue | "Merge when ready", `gh pr merge`, or the GraphQL `enqueuePullRequest` mutation | A label, or the MCP tool `queue_pull`, so people and coding agents queue the same way |
 | A PR that conflicts with its base | Removed from the queue | An agent resolves the conflict, your `verify` commands run, and the PR keeps its place |

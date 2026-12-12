@@ -1,6 +1,32 @@
 # The orchestrator, rolled out by deploy/gcp/deploy.sh with __PROJECT__, __REGION__,
-# __PUBLIC_URL__, __ORCHESTRATOR_IMAGE__, __POSTHOG_KEY__ and __STRIPE_PRICE__ filled in.
+# __PUBLIC_URL__, __ORCHESTRATOR_IMAGE__ and __POSTHOG_KEY__ filled in.
 
+# The orchestrator's secrets, as files named after the variables they set. Read with its own
+# identity, by the Secret Manager add-on.
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: mergepatrol
+  namespace: mergepatrol
+spec:
+  provider: gke
+  parameters:
+    secrets: |
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-database-url/versions/latest
+        path: MERGEPATROL_DATABASE_URL
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-secret-key/versions/latest
+        path: MERGEPATROL_SECRET_KEY
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-app-id/versions/latest
+        path: MERGEPATROL_GITHUB_APP_ID
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-app-private-key/versions/latest
+        path: MERGEPATROL_GITHUB_APP_PRIVATE_KEY
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-client-id/versions/latest
+        path: MERGEPATROL_GITHUB_CLIENT_ID
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-client-secret/versions/latest
+        path: MERGEPATROL_GITHUB_CLIENT_SECRET
+      - resourceName: projects/__PROJECT__/secrets/mergepatrol-github-webhook-secret/versions/latest
+        path: MERGEPATROL_GITHUB_WEBHOOK_SECRET
+---
 # One instance: the queue runs in the background, not per request. During a deploy the new one
 # serves requests and waits for the queue lock in Postgres, which the old one lets go of on
 # SIGTERM. The repo caches live on its disk.
@@ -97,8 +123,6 @@ spec:
               value: http://$(POD_IP):8081
             - name: MERGEPATROL_POSTHOG_KEY
               value: __POSTHOG_KEY__
-            - name: MERGEPATROL_STRIPE_PRICE
-              value: __STRIPE_PRICE__
           ports:
             - containerPort: 8080
             - containerPort: 8081

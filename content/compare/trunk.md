@@ -13,7 +13,7 @@ against Trunk's docs and [pricing](https://trunk.io/pricing) on 31 October 2026.
 
 | | Trunk Merge Queue | MergeLoop |
 | --- | --- | --- |
-| Price | Free for up to 5 committers; Team price after the trial not listed; Enterprise custom | Public repos free; private repos $15 a seat a month after a 14-day trial; self-hosted free |
+| Price | Free for up to 5 committers; Team price after the trial not listed; Enterprise custom | Self-hosted with no licence fee for public or private repos |
 | Parallel testing | Predictive testing and parallel lanes | No speculative builds: one batch of up to `batch_size` PRs (8 by default) |
 | Batching | A failed batch is split in half and retried; passing PRs merge | A failed batch is split in half down to the PR that broke it |
 | A PR that conflicts | Back to its author: we found no conflict agent in its docs | An agent resolves the conflict, checked by your `verify` commands |

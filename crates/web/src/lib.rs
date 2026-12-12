@@ -3,7 +3,6 @@
 
 mod api;
 mod auth;
-mod billing;
 mod blog;
 mod builds;
 mod changelog;
@@ -26,7 +25,6 @@ use axum::Router;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use mergepatrol_analytics::Analytics;
-use mergepatrol_billing::Billing;
 use mergepatrol_core::RepoSettings;
 use mergepatrol_github::{AppCredentials, GitHub};
 use mergepatrol_resolver::ChatGptAuth;
@@ -39,7 +37,6 @@ pub use auth::{
     AnalyticsView, AppView, ManifestForm, ManifestRequest, SessionStatus, SessionView, Unlock,
     UserView,
 };
-pub use billing::{AccessView, BillingView, PricingView, RedirectView};
 pub use builds::*;
 pub use gate::merge_requested;
 pub use review::*;
@@ -61,8 +58,6 @@ pub struct WebConfig {
     pub repo_defaults: RepoSettings,
     /// Product analytics: off self-hosted.
     pub analytics: Analytics,
-    /// Hosted billing: off self-hosted.
-    pub billing: Option<Arc<Billing>>,
     /// OpenAI's sign-in, for ChatGPT logins.
     pub chatgpt: ChatGptAuth,
     /// Another API that serves OpenAI's, such as a LiteLLM proxy: the root, without `/v1`. An
@@ -82,7 +77,6 @@ struct AppState {
     wake: Arc<dyn Wake>,
     repo_defaults: Arc<RepoSettings>,
     analytics: Analytics,
-    billing: Option<Arc<Billing>>,
     chatgpt: ChatGptAuth,
     openai_upstream: Option<Arc<str>>,
     /// What GitHub said lately of the tokens MCP calls come with.
@@ -135,7 +129,6 @@ fn state(
         wake: config.wake,
         repo_defaults: Arc::new(config.repo_defaults),
         analytics: config.analytics,
-        billing: config.billing,
         chatgpt: config.chatgpt,
         openai_upstream: config.openai_upstream.map(Into::into),
         seen: Arc::default(),
@@ -390,7 +383,6 @@ mod tests {
                 review: Default::default(),
             },
             analytics: Analytics::default(),
-            billing: None,
             chatgpt: ChatGptAuth::default(),
             openai_upstream: None,
         }
@@ -1168,60 +1160,11 @@ mod tests {
             .status()
     }
 
-    /// Another process on the same database, with billing on.
-    async fn billed(pool: PgPool) -> Router {
-        let pg = Arc::new(PgStore::migrate(pool).await.unwrap());
-        let store: Arc<dyn Store> = pg.clone();
-        let vault = Arc::new(Vault::new(store.clone(), KEY).unwrap());
-        let stripe = mergepatrol_billing::StripeConfig {
-            secret_key: "sk_test".into(),
-            webhook_secret: "whsec".into(),
-            price: "price".into(),
-        };
-        let mut config = web_config(None, Arc::default());
-        config.billing = Some(Arc::new(Billing::new(
-            pg.clone(),
-            stripe,
-            "http://localhost:8080",
-        )));
-        router(store, pg, vault, config)
-    }
-
     async fn body(router: &Router, path: &str, cookie: &str) -> String {
         let req = Request::get(path).header("cookie", cookie);
         let res = send(router, req.body(Body::empty()).unwrap()).await;
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX).await;
         String::from_utf8(bytes.unwrap().to_vec()).unwrap()
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn billing_shows_only_when_on(pool: PgPool) {
-        let (off, cookie) = signed_in(pool.clone()).await;
-        assert_eq!(body(&off, "/api/w/1/billing", &cookie).await, "null");
-        let on = billed(pool).await;
-        let view: serde_json::Value =
-            serde_json::from_str(&body(&on, "/api/w/1/billing", &cookie).await).unwrap();
-        assert_eq!(view["access"], "new");
-        assert_eq!(view["pricing"]["price_usd"], 15);
-        assert_eq!(
-            get(&on, "/api/w/2/billing", Some(&cookie)).await,
-            StatusCode::NOT_FOUND
-        );
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn a_stripe_webhook_needs_billing_and_its_signature(pool: PgPool) {
-        let stripe = |router: Router, signature: &'static str| async move {
-            let req = Request::post("/webhooks/stripe")
-                .header("stripe-signature", signature)
-                .body(Body::from("{}"))
-                .unwrap();
-            send(&router, req).await.status()
-        };
-        let off = restarted(pool.clone(), None).await;
-        assert_eq!(stripe(off, "t=1,v1=00").await, StatusCode::NOT_FOUND);
-        let on = billed(pool).await;
-        assert_eq!(stripe(on, "t=1,v1=00").await, StatusCode::UNAUTHORIZED);
     }
 
     #[sqlx::test(migrations = false)]
@@ -1607,7 +1550,10 @@ mod tests {
                 "{path}: {app}"
             );
         }
-        assert_eq!(get(&router, "/docs/pricing", None).await, StatusCode::OK);
+        assert_eq!(
+            get(&router, "/docs/configuration", None).await,
+            StatusCode::OK
+        );
         assert!(
             body(&router, "/llms.txt", "")
                 .await
@@ -2058,11 +2004,6 @@ mod tests {
     /// said that token, and `ghp_y`, read `o/r` (installation 1) and `o/off` (no installation),
     /// and that `ghp_y`'s user administers `o/r`. `ghp_z` reads `o/r` too, without admin.
     async fn v1_router(pool: PgPool) -> (Router, Arc<dyn Store>) {
-        v1_router_billed(pool, false).await
-    }
-
-    /// `v1_router`, with billing on when `billed`.
-    async fn v1_router_billed(pool: PgPool, billed: bool) -> (Router, Arc<dyn Store>) {
         let pg = Arc::new(PgStore::migrate(pool).await.unwrap());
         let store: Arc<dyn Store> = pg.clone();
         let vault = Vault::new(store.clone(), KEY).unwrap();
@@ -2071,19 +2012,7 @@ mod tests {
             ..expired_token()
         };
         old_session(&*store, &vault, now() - 60, Some(live)).await;
-        let mut config = web_config(Some(app(None)), Arc::default());
-        if billed {
-            let stripe = mergepatrol_billing::StripeConfig {
-                secret_key: "sk_test".into(),
-                webhook_secret: "whsec".into(),
-                price: "price".into(),
-            };
-            config.billing = Some(Arc::new(Billing::new(
-                pg.clone(),
-                stripe,
-                "http://localhost:8080",
-            )));
-        }
+        let config = web_config(Some(app(None)), Arc::default());
         let state = state(store.clone(), pg, Arc::new(vault), config);
         state.seen.assume_repos("ghu_x", 1, &READABLE);
         for token in ["ghu_x", "ghp_y"] {
@@ -2410,10 +2339,10 @@ mod tests {
     }
 
     #[sqlx::test(migrations = false)]
-    async fn v1_says_what_holds_or_stops_a_pr_before_it_is_queued(pool: PgPool) {
+    async fn v1_names_missing_model_keys_before_a_pr_is_queued(pool: PgPool) {
         use mergepatrol_core::{Provider, SpendTask};
         use mergepatrol_store::{AgentTask, CHATGPT_LOGIN, api_key_secret};
-        let (router, store) = v1_router_billed(pool, true).await;
+        let (router, store) = v1_router(pool).await;
         let vault = Vault::new(store.clone(), KEY).unwrap();
         let repo = RepoName::parse("o/r").unwrap();
         let status = || async {
@@ -2435,19 +2364,12 @@ mod tests {
             task(SpendTask::Fix, Provider::Anthropic),
             task(SpendTask::Review, Provider::OpenAi),
         ];
-        store.set_repo_read(1, &repo, true, &agent).await.unwrap();
-        let private = status().await;
-        assert_eq!(private["state"], "on");
+        store.set_repo_read(1, &repo, &agent).await.unwrap();
+        let configured = status().await;
+        assert_eq!(configured.get("hold"), Some(&null()));
+        assert_eq!(configured["state"], "on");
         assert_eq!(
-            private["hold"],
-            serde_json::json!({
-                "reason": "no_subscription",
-                "layer": null,
-                "message": "private repos need a MergeLoop subscription",
-            })
-        );
-        assert_eq!(
-            private["missing_key"],
+            configured["missing_key"],
             serde_json::json!({
                 "tasks": [
                     { "task": "rebase", "provider": "anthropic" },
@@ -2471,34 +2393,8 @@ mod tests {
         vault.set(scope, CHATGPT_LOGIN, "{}").await.unwrap();
         assert_eq!(status().await["missing_key"], null());
 
-        // A public repo, under the fair-use limit, needs no subscription.
-        store.set_repo_read(1, &repo, false, &agent).await.unwrap();
-        assert_eq!(status().await["hold"], null());
-        // Nor does anything hold a PR where the queue is off.
-        store.set_repo_read(1, &repo, true, &agent).await.unwrap();
         store.set_repo_enabled(1, &repo, Some(false)).await.unwrap();
         assert_eq!(status().await["hold"], null());
-    }
-
-    #[sqlx::test(migrations = false)]
-    async fn v1_holds_nothing_for_a_subscription_without_billing(pool: PgPool) {
-        use mergepatrol_store::AgentTask;
-        let (router, store) = v1_router(pool).await;
-        let repo = RepoName::parse("o/r").unwrap();
-        store.set_has_config(1, &repo, true).await.unwrap();
-        let rebase = AgentTask {
-            task: mergepatrol_core::SpendTask::Rebase,
-            provider: Default::default(),
-        };
-        store
-            .set_repo_read(1, &repo, true, &[rebase])
-            .await
-            .unwrap();
-        let res = v1_get(&router, "/api/v1/repos/o/r/pulls/1", &[BEARER]).await;
-        let status = json_of(res).await["mergeloop"].clone();
-        // Self-hosted, a private repo queues; the workspace still needs its own key.
-        assert_eq!(status["hold"], null());
-        assert_eq!(status["missing_key"]["tasks"][0]["task"], "rebase");
     }
 
     fn null() -> serde_json::Value {

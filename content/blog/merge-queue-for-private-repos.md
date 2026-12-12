@@ -71,17 +71,8 @@ The parts that matter when you are choosing:
 
 ## What it costs
 
-- **Public repositories: free.**
-- **Private repositories: $15 per seat per month, after a 14-day trial that needs no card.** A
-  seat is a developer whose pull request joined a private repository's queue; it is taken with
-  their first such pull request. A pull request authored by an App, such as Dependabot, takes no
-  seat.
-- **Without a subscription**, waiting private-repo pull requests go on hold, with a comment that
-  links to Settings.
-- **Self-hosted: no licence fee**, and no per-seat limit; you pay for the host and the model calls.
-
-The comparison to make is against your own rebasing time and against Enterprise Cloud, not
-against a free plan you cannot use.
+Self-hosting this fork carries no licence fee for either public or private repositories. You pay
+for your host and any model calls your agents make.
 
 ## Trying it without committing
 
