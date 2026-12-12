@@ -26,6 +26,15 @@ pub async fn serve(State(state): State<AppState>, method: Method, uri: Uri) -> R
             .into_response();
     }
     let path = uri.path().trim_start_matches('/');
+    // An unknown workspace API endpoint must not serve the SPA to a JSON client.
+    // An account named "api" with a repo named "w" still has a dashboard at /api/w/pull/1.
+    if path
+        .strip_prefix("api/w/")
+        .and_then(|rest| rest.split('/').next())
+        .is_some_and(|id| id.parse::<u64>().is_ok())
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match path {
         "robots.txt" => return robots(&state.public_url).into_response(),
         "sitemap.xml" => {

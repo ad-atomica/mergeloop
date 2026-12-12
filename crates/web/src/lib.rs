@@ -1536,6 +1536,16 @@ mod tests {
                 .contains("(http://localhost:8080/compare/github-merge-queue)")
         );
         assert_eq!(get(&router, "/compare", None).await, StatusCode::OK);
+        assert_eq!(
+            get(&router, "/api/w/1/billing", None).await,
+            StatusCode::NOT_FOUND
+        );
+        if !body(&router, "/api/w/pull/1", "")
+            .await
+            .contains("not built")
+        {
+            assert_eq!(get(&router, "/api/w/pull/1", None).await, StatusCode::OK);
+        }
         // A workspace named `compare` or `docs` keeps its dashboard: only pages that exist are
         // taken. The path is still a 404, so a crawler does not index a dead link as a page.
         for path in ["/compare/queue", "/docs/queue"] {

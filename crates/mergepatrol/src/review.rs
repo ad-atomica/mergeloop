@@ -576,8 +576,8 @@ impl Reviewing<'_> {
     }
 }
 
-/// Runs a job in the sandbox, on one of its slots: the directory its output is in. Hosted, it
-/// counts as the queue's jobs do. `Outdated` if the PR moved off the job's head first.
+/// Runs a job in a sandbox slot and returns its output directory. Returns `Outdated` if the
+/// PR moves off the job's head first.
 async fn run_job(
     ctx: &Ctx,
     gh: &Installation,
