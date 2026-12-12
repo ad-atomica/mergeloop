@@ -269,6 +269,7 @@ fn pr_node(pr: &PullRequest) -> Value {
         "baseRefName": pr.base_ref_name,
         "headRefName": pr.head_ref_name,
         "headRefOid": pr.head_ref_oid,
+        "reviewThreads": { "nodes": [], "pageInfo": { "hasNextPage": false } },
         "labels": { "nodes": labels },
         "stack": pr.stack.as_ref().map(|s| {
             json!({ "number": s.number, "baseRefName": s.base_ref_name })
