@@ -2857,6 +2857,7 @@ mod tests {
                     "labels": { "nodes": [] }, "files": { "nodes": [] },
                     "url": "u", "createdAt": "c", "additions": 0, "deletions": 0,
                     "changedFiles": 345, "author": { "login": "ada", "avatarUrl": "" },
+                    "reviewThreads": { "nodes": [], "pageInfo": { "hasNextPage": false } },
                     "latestOpinionatedReviews": { "nodes": [] },
                     "reviewRequests": { "nodes": [] }, "commits": { "nodes": [] },
                 });

@@ -88,6 +88,11 @@ pub struct Reader<'a> {
     pub unkept: Unkept,
 }
 
+/// A snapshot saved before review threads were paginated may contain only their first page.
+fn has_all_threads(node: &Value) -> bool {
+    node["reviewThreads"]["pageInfo"]["hasNextPage"] == false
+}
+
 impl Reader<'_> {
     pub async fn config_file(&self, repo: &RepoName) -> Result<ConfigText> {
         let reads = self.store.github_reads(self.installation, repo).await?;
@@ -119,6 +124,9 @@ impl Reader<'_> {
         let mut writes = Vec::new();
         for pr in &reads.prs {
             if let (true, Some(node)) = (pr.fresh(), &pr.node) {
+                if !has_all_threads(node) {
+                    return self.read_all(repo, labels, &reads, &asked).await;
+                }
                 nodes.push(node.clone());
                 continue;
             }
@@ -216,7 +224,9 @@ impl Reader<'_> {
             return direct.await;
         };
         let pr = reads.prs.iter().find(|p| p.number == number);
-        if let Some(node) = pr.filter(|p| p.fresh()).and_then(|p| p.node.as_ref()) {
+        if let Some(node) = pr.filter(|p| p.fresh()).and_then(|p| p.node.as_ref())
+            && has_all_threads(node)
+        {
             return PullRequest::from_node(node, repository);
         }
         let node = self.reads.pull_request_node(repo, number).await?;
@@ -577,6 +587,7 @@ mod tests {
             "isCrossRepository": false, "reviewDecision": null, "baseRefName": "main",
             "headRefName": format!("b{number}"), "headRefOid": format!("h{number}"),
             "labels": { "nodes": [{ "name": label }] }, "files": { "nodes": [] }, "stack": null,
+            "reviewThreads": { "nodes": [], "pageInfo": { "hasNextPage": false } },
             "url": "u", "createdAt": format!("2026-10-0{number}T00:00:00Z"), "additions": 0,
             "deletions": 0, "changedFiles": 0, "author": null,
             "latestOpinionatedReviews": { "nodes": [] }, "reviewRequests": { "nodes": [] },
@@ -674,6 +685,45 @@ mod tests {
             assert_eq!(numbers(&reader, "mp").await, [1]);
         }
         assert_eq!(gh.calls(), ["config", "snapshot"]);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn a_cached_first_page_is_refreshed_before_the_queue_uses_its_count(pool: PgPool) {
+        let store = PgStore::migrate(pool).await.unwrap();
+        let gh = Fake::default();
+        for number in [1, 2] {
+            gh.set_pr(number, "OPEN", "mp");
+            gh.prs.lock().unwrap().get_mut(&number).unwrap()["reviewThreads"] =
+                json!({ "nodes": vec![json!({ "isResolved": true }); 100] });
+        }
+        let reader = Reader {
+            installation: 1,
+            reads: &gh,
+            store: &store,
+            unkept: Unkept::default(),
+        };
+        // Populate the store with the nodes an older version would have saved.
+        numbers(&reader, "mp").await;
+        for pr in gh.prs.lock().unwrap().values_mut() {
+            let threads = &mut pr["reviewThreads"];
+            threads["nodes"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({ "isResolved": false }));
+            threads["pageInfo"] = json!({ "hasNextPage": false });
+        }
+        let direct = async { anyhow::bail!("expected the PR to be refreshed from GitHub") };
+        assert_eq!(
+            reader
+                .pull_request(&repo(), 1, direct)
+                .await
+                .unwrap()
+                .unresolved_threads,
+            1
+        );
+        let snapshot = reader.snapshot(&repo(), &labels("mp")).await.unwrap();
+        assert_eq!(snapshot.labeled[1].unresolved_threads, 1);
+        assert_eq!(gh.calls(), ["snapshot", "pr 1", "snapshot"]);
     }
 
     #[sqlx::test(migrations = false)]

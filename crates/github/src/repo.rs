@@ -76,8 +76,7 @@ pub struct PullRequest {
     /// The repo the head branch is in: a fork's, for a PR from one. `None` once it is deleted.
     #[serde(default)]
     pub head_repository: Option<HeadRepository>,
-    /// How many of its review threads are unresolved, of the first 100. 0 when the query did
-    /// not ask.
+    /// How many of its review threads are unresolved. Zero when the query did not ask.
     #[serde(default, rename = "reviewThreads", deserialize_with = "unresolved")]
     pub unresolved_threads: u32,
     /// Whoever read the PR opened it: read as the App, a PR MergeLoop opened.
@@ -444,7 +443,7 @@ fn conflicting<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error>
 
 const PR_FIELDS: &str = concat!(
     summary_fields!(),
-    " mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } }"
+    " mergeable fixCommits: commits(last: 7) { nodes { commit { message } } } files(first: 100) { nodes { path } } reviewThreads(first: 100) { nodes { isResolved } pageInfo { hasNextPage endCursor } }"
 );
 
 /// The labeled PRs a snapshot reads at a time. GraphQL charges a point per 100 requests its lists
@@ -621,6 +620,9 @@ impl Installation {
         }
         prs.sort_by_key(|pr| pr["number"].as_u64());
         prs.dedup_by_key(|pr| pr["number"].as_u64());
+        for pr in &mut prs {
+            self.complete_review_threads(repo, pr).await?;
+        }
         Ok(SnapshotParts { repository, prs })
     }
 
@@ -674,8 +676,9 @@ impl Installation {
                 json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
             .await?;
-        let pr = data["repository"]["pullRequest"].take();
+        let mut pr = data["repository"]["pullRequest"].take();
         anyhow::ensure!(pr.is_object(), "no PR #{number} in {repo}");
+        self.complete_review_threads(repo, &mut pr).await?;
         Ok(pr)
     }
 
@@ -689,47 +692,75 @@ impl Installation {
             }}",
             code_owners = codeowners::FIELDS,
         );
-        let data: Value = self
+        let mut data: Value = self
             .graphql(
                 "pull request",
                 &query,
                 json!({ "owner": repo.owner, "name": repo.name, "number": number }),
             )
             .await?;
-        let r = &data["repository"];
-        let mut pr: PullRequest = serde_json::from_value(r["pullRequest"].clone())?;
-        pr.check_code_owners(CodeOwners::from_repository(r).as_ref());
-        Ok(pr)
+        let r = &mut data["repository"];
+        let mut pr = r["pullRequest"].take();
+        self.complete_review_threads(repo, &mut pr).await?;
+        PullRequest::from_node(&pr, r)
     }
 
-    /// How many of the PR's review threads are unresolved, of the first 100, as GitHub has them
-    /// now: never from a snapshot, which can predate a thread just posted.
+    /// Count from a fresh read, since a snapshot can predate a newly posted thread.
     pub async fn unresolved_threads(&self, repo: &RepoName, number: PrNumber) -> Result<u32> {
-        #[derive(Deserialize)]
-        struct Data {
-            repository: Repo,
+        let mut pr = self.review_thread_page(repo, number, None).await?;
+        self.complete_review_threads(repo, &mut pr).await?;
+        Ok(unresolved(&pr["reviewThreads"])?)
+    }
+
+    /// Keep every thread in the PR node so cached reads count the same threads as fresh ones.
+    async fn complete_review_threads(&self, repo: &RepoName, pr: &mut Value) -> Result<()> {
+        let number = pr["number"].as_u64().context("pullRequest.number")?;
+        let threads = &mut pr["reviewThreads"];
+        while threads["pageInfo"]["hasNextPage"]
+            .as_bool()
+            .context("reviewThreads.pageInfo.hasNextPage")?
+        {
+            let cursor = threads["pageInfo"]["endCursor"]
+                .as_str()
+                .context("reviewThreads.pageInfo.endCursor")?;
+            let mut next = self.review_thread_page(repo, number, Some(cursor)).await?;
+            let page = &mut next["reviewThreads"];
+            anyhow::ensure!(
+                page["pageInfo"]["hasNextPage"] != true || page["pageInfo"]["endCursor"] != cursor,
+                "review thread cursor did not advance"
+            );
+            threads["nodes"]
+                .as_array_mut()
+                .context("reviewThreads.nodes")?
+                .append(
+                    page["nodes"]
+                        .as_array_mut()
+                        .context("reviewThreads.nodes")?,
+                );
+            threads["pageInfo"] = page["pageInfo"].take();
         }
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Repo {
-            pull_request: Pr,
-        }
-        #[derive(Deserialize)]
-        struct Pr {
-            #[serde(rename = "reviewThreads", deserialize_with = "unresolved")]
-            unresolved: u32,
-        }
-        let data: Data = self
+        Ok(())
+    }
+
+    async fn review_thread_page(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        after: Option<&str>,
+    ) -> Result<Value> {
+        let mut data: Value = self
             .graphql(
                 "unresolved threads",
-                "query($owner: String!, $name: String!, $number: Int!) {
+                "query($owner: String!, $name: String!, $number: Int!, $after: String) {
                   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-                    reviewThreads(first: 100) { nodes { isResolved } } } }
+                    number reviewThreads(first: 100, after: $after) {
+                      nodes { isResolved } pageInfo { hasNextPage endCursor }
+                    } } }
                 }",
-                json!({ "owner": repo.owner, "name": repo.name, "number": number }),
+                json!({ "owner": repo.owner, "name": repo.name, "number": number, "after": after }),
             )
             .await?;
-        Ok(data.repository.pull_request.unresolved)
+        Ok(data["repository"]["pullRequest"].take())
     }
 
     /// The open PRs of the stack, bottom to top. Its merged layers are left out.
@@ -1911,7 +1942,7 @@ mod tests {
     /// A labeled PR as the snapshot query returns it.
     fn pr_node(number: u64) -> String {
         format!(
-            r#"{{"number":{number},"state":"OPEN","title":"t","body":"","isDraft":false,"isCrossRepository":false,"reviewDecision":null,"baseRefName":"main","headRefName":"b{number}","headRefOid":"h{number}","labels":{{"nodes":[{{"name":"mp"}}]}},"files":{{"nodes":[]}},"stack":null,"url":"u","createdAt":"2026-10-01T00:00:00Z","additions":0,"deletions":0,"changedFiles":0,"author":null,"latestOpinionatedReviews":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"commits":{{"nodes":[]}}}}"#
+            r#"{{"number":{number},"state":"OPEN","title":"t","body":"","isDraft":false,"isCrossRepository":false,"reviewDecision":null,"baseRefName":"main","headRefName":"b{number}","headRefOid":"h{number}","labels":{{"nodes":[{{"name":"mp"}}]}},"files":{{"nodes":[]}},"reviewThreads":{{"nodes":[],"pageInfo":{{"hasNextPage":false}}}},"stack":null,"url":"u","createdAt":"2026-10-01T00:00:00Z","additions":0,"deletions":0,"changedFiles":0,"author":null,"latestOpinionatedReviews":{{"nodes":[]}},"reviewRequests":{{"nodes":[]}},"commits":{{"nodes":[]}}}}"#
         )
     }
 
@@ -1975,6 +2006,75 @@ mod tests {
             r#"{{"data":{{"repository":{{"id":"R","trigger":{{"name":"mp"}},"priority":null,"failed":{{"name":"mp:failed"}},"viewerDefaultMergeMethod":"SQUASH","defaultBranchRef":{{"name":"main","target":{{"oid":"t"}}}},"pullRequests":{{"nodes":[{}],"pageInfo":{page_info}}}}}}}}}"#,
             nodes.join(",")
         ))
+    }
+
+    #[tokio::test]
+    async fn the_queue_counts_a_review_thread_on_page_two_until_it_is_resolved() {
+        let repo = RepoName::parse("o/r").unwrap();
+        let labels = Labels {
+            trigger: "mp".into(),
+            priority: "priority".into(),
+            failed: "failed".into(),
+        };
+        for resolved in [false, true] {
+            let gh = fake::answered_by(move |_, _, body| {
+                let request: Value = serde_json::from_str(body).unwrap();
+                let query = request["query"].as_str().unwrap();
+                let vars = &request["variables"];
+                let threads = query.split_once("reviewThreads(").unwrap().1;
+                assert!(
+                    threads.contains("nodes { isResolved } pageInfo { hasNextPage endCursor }")
+                );
+                let page = if vars["after"].is_null() {
+                    json!({
+                        "nodes": vec![json!({ "isResolved": true }); 100],
+                        "pageInfo": { "hasNextPage": true, "endCursor": "thread-100" }
+                    })
+                } else {
+                    assert_eq!(vars["number"], 7);
+                    assert_eq!(vars["after"], "thread-100");
+                    assert!(query.contains("after: $after"));
+                    json!({
+                        "nodes": [{ "isResolved": resolved }],
+                        "pageInfo": { "hasNextPage": false, "endCursor": "thread-101" }
+                    })
+                };
+                let mut pr: Value = serde_json::from_str(&pr_node(7)).unwrap();
+                pr["reviewThreads"] = page;
+                let repository = if query.contains("pullRequests(") {
+                    let mut snapshot: Value =
+                        serde_json::from_str(snapshot_page(0..0, None)).unwrap();
+                    let mut repository = snapshot["data"]["repository"].take();
+                    if query.contains("labels: [$label]") {
+                        repository["pullRequests"]["nodes"] = json!([pr]);
+                    }
+                    repository
+                } else {
+                    json!({ "pullRequest": pr })
+                };
+                (
+                    200,
+                    json!({ "data": { "repository": repository } }).to_string(),
+                )
+            })
+            .await;
+
+            let expected = u32::from(!resolved);
+            let snapshot = gh.snapshot(&repo, &labels).await.unwrap();
+            assert_eq!(snapshot.labeled[0].unresolved_threads, expected);
+            assert_eq!(gh.unresolved_threads(&repo, 7).await.unwrap(), expected);
+            let node = gh.pull_request_node(&repo, 7).await.unwrap();
+            assert_eq!(
+                PullRequest::from_node(&node, &Value::Null)
+                    .unwrap()
+                    .unresolved_threads,
+                expected
+            );
+            assert_eq!(
+                gh.pull_request(&repo, 7).await.unwrap().unresolved_threads,
+                expected
+            );
+        }
     }
 
     #[tokio::test]
@@ -2208,6 +2308,7 @@ mod tests {
         "pullRequest":{"number":11186,"state":"OPEN","title":"ci","body":"","isDraft":false,"isCrossRepository":false,
             "reviewDecision":null,"baseRefName":"main","headRefName":"ci","headRefOid":"abc",
             "labels":{"nodes":[]},"files":{"nodes":[{"path":".github/dependabot.yml"}]},
+            "reviewThreads":{"nodes":[],"pageInfo":{"hasNextPage":false}},
             "url":"","createdAt":"","additions":1,"deletions":0,"changedFiles":1,"author":null,
             "latestOpinionatedReviews":{"nodes":[]},"reviewRequests":{"nodes":[]},"commits":{"nodes":[]}},
         "defaultBranchRef":{"name":"main","rules":{"nodes":[{"parameters":{"requireCodeOwnerReview":true}},{"parameters":null}]}},
