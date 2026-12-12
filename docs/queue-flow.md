@@ -63,4 +63,6 @@ Dashed is planned, and not built.
 - **Getting ready never ejects.** What it cannot settle goes on to the lane, whose job ejects as it always did: a failed job, no fixes left, or a check that never finishes.
 - **The lane's job** rebases a PR that runs alone when it must, and waits for its checks. A skipped rebase means the PR merges on checks that ran before the trunk's newest commits, so nothing tested the two together. If GitHub refuses that merge, the job rebases after all. A conflict or a failed check goes back to getting ready, and the PR keeps its place while the next one goes on. Only forks and heads getting ready could not settle stay in the lane.
 
+If the queue restarts during a merge, it first checks whether GitHub completed it. An unmerged PR must still qualify for its destination’s queue. A PR moved to a branch without a queue waits on hold in the default lane.
+
 The code is `crates/mergepatrol/src/queue/prep.rs` for getting ready, `run_job` in `crates/mergepatrol/src/queue.rs` for the lane, and `crates/mergepatrol/src/review.rs` for the review.
