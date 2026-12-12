@@ -6,7 +6,8 @@
 apiVersion: secrets-store.csi.x-k8s.io/v1
 kind: SecretProviderClass
 metadata:
-  name: mergepatrol
+  # Older ReplicaSets still use the original class if they restart during rollout or rollback.
+  name: mergepatrol-orchestrator
   namespace: mergepatrol
 spec:
   provider: gke
@@ -159,7 +160,7 @@ spec:
             driver: secrets-store-gke.csi.k8s.io
             readOnly: true
             volumeAttributes:
-              secretProviderClass: mergepatrol
+              secretProviderClass: mergepatrol-orchestrator
         - name: data
           emptyDir:
             sizeLimit: 9Gi
